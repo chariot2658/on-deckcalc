@@ -90,6 +90,10 @@ jobs:
         if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
         working-directory: deckcalc
         run: node test/search.test.js
+      - name: reward-replay.test.js（評級與活動收益）
+        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
+        working-directory: deckcalc
+        run: node test/reward-replay.test.js
       - name: coverage.test.js（每張卡的技能都有算到）
         if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
         working-directory: deckcalc

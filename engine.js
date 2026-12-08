@@ -502,7 +502,9 @@
     const effects = eventId ? eventEffects(m, eventId) : [];
     const ranks = (player && player.characterRanks) || {};
     let totalRank = 0;
-    for (const k of Object.keys(ranks)) totalRank += Number(ranks[k]) || 0;
+    for (const c of m.characters.values()) {
+      if (!c._isNonPlayable) totalRank += Number(ranks[c._id]) || 1;
+    }
     let vip = 0;
     for (const r of m.t.MasterVipRankBonus) if (r._vipBonusType === 7 && r._vipRank === (player.vipRank || 1)) vip = r._value;
     const ctx = {
@@ -1429,20 +1431,25 @@
   // ---------------------------------------------------------------------------------------------------------------
   // Play accuracy
 
-  /**
-   * Score share kept when the combo breaks (Miss or Bad) at judged note i of n, for every i. A note scores in
-   * proportion to 1 + min(combo bonus, 1) at the combo before it (ournotes-deck score.rs), so with equal note weights
-   * a break at i keeps F(i) + F(n - i - 1) of F(n), F(k) the summed factors of an unbroken run of k notes. Skills and
-   * note types weigh notes unequally; on 夢現妄想世界 EXPERT this is within 1.3% of the simulation.
-   */
-  function comboBreakFactors(m, n) {
-    if (m.breakFactors.has(n)) return m.breakFactors.get(n);
-    const F = new Float64Array(n + 1);
+  // Score of a run of k consecutive notes, for each k up to n. Each note has unit weight and uses the combo before it.
+  function comboRunScores(m, n) {
+    const scores = new Float64Array(n + 1);
     let k = 0;
     for (let c = 0; c < n; c++) {
       while (k < m.comboBonus.length && m.comboBonus[k][0] <= c) k++;
-      F[c + 1] = F[c] + 1 + Math.min(k ? m.comboBonus[k - 1][1] : 0, 1);
+      scores[c + 1] = scores[c] + 1 + Math.min(k ? m.comboBonus[k - 1][1] : 0, 1);
     }
+    return scores;
+  }
+
+  /**
+   * Score share kept when the combo breaks (Miss or Bad) at judged note i of n, for every i: the sum of the two
+   * surviving runs divided by the unbroken score. Despite using equal note weights, this is within 1.3% of the
+   * simulation on 夢現妄想世界 EXPERT.
+   */
+  function comboBreakFactors(m, n) {
+    if (m.breakFactors.has(n)) return m.breakFactors.get(n);
+    const F = comboRunScores(m, n);
     const g = new Float64Array(n);
     for (let i = 0; i < n; i++) g[i] = (F[i] + F[n - i - 1]) / F[n];
     m.breakFactors.set(n, g);
@@ -1451,30 +1458,42 @@
 
   /**
    * Score shares a play on chart `scoreId` keeps, as weighted outcomes [share, weight]: accuracy {perfectRate (0..1),
-   * breaks (combo breaks per live)}. Each non-Perfect note is taken as a Great (80%). Breaks fall at uniform judged
-   * notes: enumerated for one break, sampled (fixed seed) for more; a fraction of a break mixes the two neighbouring
-   * counts.
+   * breaks (combo breaks per live)}. Each non-Perfect note is taken as a Great (80%). Break positions are uniform
+   * distinct judged notes: enumerated for one break, sampled (fixed seed) for more. A fraction of a break mixes
+   * the two neighbouring counts.
    */
   function playShares(m, scoreId, accuracy) {
     const great = accuracy ? 1 - 0.2 * Math.min(1, Math.max(0, 1 - (accuracy.perfectRate ?? 1))) : 1;
-    const b = accuracy ? Math.max(0, accuracy.breaks || 0) : 0;
     const sc = m.musicScores.get(scoreId);
     const n = sc ? sc._fullComboCount : 0;
+    const b = accuracy ? Math.min(n, Math.max(0, accuracy.breaks || 0)) : 0;
     if (!b || n < 2) return [[great, 1]];
-    const g = comboBreakFactors(m, n);
     const k = Math.floor(b);
     const frac = b - k;
     let seed = 12345;
-    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const rnd = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+    const F = b > 1 ? comboRunScores(m, n) : null;
     const of = (breaks, weight) => {
       if (!weight) return [];
       if (breaks === 0) return [[great, weight]];
-      if (breaks === 1) return Array.from(g, (x) => [great * x, weight / n]);
+      if (breaks === 1) return Array.from(comboBreakFactors(m, n), (x) => [great * x, weight / n]);
+      if (breaks === n) return [[0, weight]];
       const N = 2000;
       return Array.from({ length: N }, () => {
-        let x = great;
-        for (let j = 0; j < breaks; j++) x *= g[Math.floor(rnd() * n)];
-        return [x, weight / N];
+        // Floyd's algorithm samples a uniform set of breaks without replacement.
+        const misses = new Set();
+        for (let j = n - breaks; j < n; j++) {
+          const note = Math.floor(rnd() * (j + 1));
+          misses.add(misses.has(note) ? j : note);
+        }
+        let sum = 0;
+        let start = 0;
+        for (const note of [...misses].sort((a, b) => a - b)) {
+          sum += F[note - start];
+          start = note + 1;
+        }
+        sum += F[n - start];
+        return [great * (sum / F[n]), weight / N];
       });
     };
     return of(k, 1 - frac).concat(of(k + 1, frac));
@@ -1715,7 +1734,9 @@
   /**
    * What a score-objective search plays, for Simulate.snapSkillRates to measure first: per song, the charts whose
    * score per unit of power with the roster's five best skills is within `margin` of the song's best chart (a lower
-   * difficulty seldom scores more), and one owned member and snap of every class of pairings (snapSkillClass), with the
+   * difficulty seldom scores more). Arena and challenge rewards consider every allowed chart, since lower difficulties
+   * can score more after mission overrides or clear the same rank in less time. The scope also includes
+   * one owned member and snap of every class of pairings (snapSkillClass), with the
    * keys (snapSkillKey) of the class. Returns {scoreIds, pairs: [{key, keys, memberKey (the key's member part), member,
    * snap}]} (member and snap as owned).
    */
@@ -1728,15 +1749,19 @@
       const r = members.map(([, v]) => skillRateOf(v, c.scoreId)).sort((a, b) => b - a);
       return c.perPower + r.slice(0, 5).reduce((a, b) => a + b, 0);
     };
-    const bySong = new Map();
-    for (const c of chartList) {
-      if (!bySong.has(c.musicId)) bySong.set(c.musicId, []);
-      bySong.get(c.musicId).push([c, top(c)]);
-    }
     const scoreIds = [];
-    for (const list of bySong.values()) {
-      const best = Math.max(...list.map((x) => x[1]));
-      for (const [c, r] of list) if (r >= (1 - margin) * best) scoreIds.push(c.scoreId);
+    if (input.arena || (input.mode === "challenge" && input.objective !== "score")) {
+      for (const c of chartList) scoreIds.push(c.scoreId);
+    } else {
+      const bySong = new Map();
+      for (const c of chartList) {
+        if (!bySong.has(c.musicId)) bySong.set(c.musicId, []);
+        bySong.get(c.musicId).push([c, top(c)]);
+      }
+      for (const list of bySong.values()) {
+        const best = Math.max(...list.map((x) => x[1]));
+        for (const [c, r] of list) if (r >= (1 - margin) * best) scoreIds.push(c.scoreId);
+      }
     }
     const pairs = new Map(); // class -> pair
     for (const [mo, v] of members) {
@@ -2498,7 +2523,7 @@
     // bonuses, every stat, skills on every chart (live, Gekisou, and the snap skills paired with it, with no boost
     // profile and the largest: a gain is linear in it), the LUCK gauge and COMBO count-up it brings, and the same card
     // type, tags and skill categories (song bonus, snap type link, leader targets), song bonus rates and leader skill.
-    // At most 4 are kept per character, the most promising first.
+    // Keep every remaining card, ordered by its estimated contribution.
     const statBase = new Map(members.map((v) => [v, memberBase(m, v, ctx).map((b, i) => b + pctOf(b, v.bandItemPct[i]))]));
     const baseSum = new Map(members.map((v) => [v, statBase.get(v).reduce((a, b) => a + b, 0)]));
     const skillsOf = new Map(members.map((v) => [v, Float64Array.from(chartList, (c) => skillRateOf(v, c))]));
@@ -2563,7 +2588,7 @@
         const key = new Map(kept.map((v) => [v, scoreKey(v)]));
         kept.sort((a, b) => key.get(b) - key.get(a));
       } else kept.sort((a, b) => bonusOf(b) - bonusOf(a) || baseSum.get(b) - baseSum.get(a));
-      candidates.push(kept.slice(0, 4));
+      candidates.push(kept);
     }
     function isUsefulLeader(v) {
       return (m.leaderEffects.get(v.leaderSkillId + ":" + v.leaderSkillLevel) || []).some((e) => e._effectValue > 0);
@@ -2671,7 +2696,7 @@
     const bEnd = new Int32Array(B);
     for (let b = 1; b < B; b++) bStart[b] = bStart[b - 1] + bCount[b - 1];
     bEnd.set(bStart);
-    const setV = new Uint8Array(nSets * 5);
+    const setV = N > 256 ? new Uint16Array(nSets * 5) : new Uint8Array(nSets * 5);
     const setSU = new Int32Array(nSets);
     const setEnum = new Int32Array(nSets); // enumeration order: ties break as in the stable sort this replaced
     let nEnum = 0;
@@ -3392,7 +3417,7 @@
 
     // Replay candidates keep the formation fixed while comparing allowed charts of the same song. This is opt-in:
     // ordinary searches retain their original result shape and chart selection. Never re-search a narrowed roster
-    // here: that would change the four-card pruning and could move the leader or snap assignments.
+    // here: that would change chart-dependent pruning and could move the leader or snap assignments.
     function withChartCandidates(d) {
       if (input.chartCandidateMargin === undefined) return d;
       const prof = deckProf(d.members, d.snaps);
@@ -3404,6 +3429,7 @@
         const v = choose(rt, d.power, d.pointBonus, d.itemBonus, scoreMode ? pair : 0);
         return deckOf(d.members, d.snaps, { ...v, power: d.power, pb: d.pointBonus, ib: d.itemBonus, prof }, rt, d.music);
       });
+      if (input.arena) return { ...d, chartCandidates: candidates };
       // Payoff has wide plateaus: several much lower-scoring charts can pay the same estimated rank. Use expected
       // own score to keep nearby difficulties, always retaining choose's original (important with combo breaks).
       const floor = Math.max(...candidates.map((c) => c.estScore)) * (1 - input.chartCandidateMargin);
@@ -4860,7 +4886,7 @@
       const key = d.members.map((v) => v.id).sort().join(",");
       if (seen.has(key)) continue;
       seen.add(key);
-      results.push(d);
+      results.push(input.replayPayoff ? withChartCandidates(d) : d);
       if (results.length >= topK) break;
     }
     songs.sort((a, b) => b.score - a.score || b.power - a.power);
@@ -5802,35 +5828,61 @@
     return out;
   }
 
-  function roomPayoff(input, chart, score, pb, ib) {
+  /** Prepare the rank/payoff calculation for repeated replay samples on one chart. */
+  function rewardModel(input, chart) {
     const m = input.master;
-    const multi = input.multi;
-    const pay = payoff(m, input.event, "normal");
-    const rate = boostRate(m, "normal", input.boosts || 0);
+    const mode = input.mode || "normal";
+    const multi = mode === "normal" && input.multi && input.multi.players >= 1 ? input.multi : null;
+    const pay = payoff(m, input.event, mode);
+    const rate = boostRate(m, mode, input.boosts || 0);
     const W = input.objective === "items" ? { point: 1, item: 1e6 } : { point: 1e6, item: 1 };
-    const dist = new Map();
-    const plays = playShares(m, chart.scoreId, input.accuracy || null);
-    for (const [others, w] of opponentLevels(multi)) {
-      const th = chart.battle
+    const cpValue = mode === "challenge" ? 0 : input.cpValue || 0;
+    const plays = playShares(m, chart.scoreId, input.accuracy || null).sort((a, b) => a[0] - b[0]);
+    const tail = new Float64Array(plays.length + 1);
+    for (let i = plays.length - 1; i >= 0; i--) tail[i] = tail[i + 1] + plays[i][1];
+    const tables = opponentLevels(multi).map(([others, w]) => {
+      const th = multi ? chart.battle
         .map(([r, base]) => [Math.max(r, 2), Math.max(0, battleRequiredScore(base, multi.players) - others)])
-        .sort((a, b) => a[1] - b[1]);
-      const lowest = Math.min(...th.map((x) => x[0]));
-      for (const [x, p] of plays) {
-        const r = scoreRankOf(th, score * x) || lowest;
-        dist.set(r, (dist.get(r) || 0) + w * p);
+        .sort((a, b) => a[1] - b[1]) : chart.thresholds;
+      return { th, w, lowest: multi ? (th.length ? Math.min(...th.map(([r]) => r)) : 2) : 0 };
+    });
+    const atLeast = (score, need) => {
+      let lo = 0;
+      let hi = plays.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (score * plays[mid][0] < need) lo = mid + 1;
+        else hi = mid;
       }
-    }
-    const out = { points: 0, items: 0, cp: 0, sc: 0, rankDist: [...dist].sort((a, b) => b[0] - a[0]) };
-    for (const [r, p] of dist) {
-      const points = eventPoints(pb, rate, pay.points.get(r) || 0);
-      const items = eventItems(pay.items.get(r) || 0, ib, rate);
-      const cp = (pay.cp.get(r) || 0) * rate;
-      out.points += p * points;
-      out.items += p * items;
-      out.cp += p * cp;
-      out.sc += p * ((points + cp * (input.cpValue || 0)) * W.point + items * W.item);
-    }
-    return out;
+      return tail[lo] / tail[0];
+    };
+    return (scores, pb, ib) => {
+      const dist = new Map();
+      for (const { th, w, lowest } of tables) {
+        const add = (r, p) => { if (p > 0) dist.set(r, (dist.get(r) || 0) + w * p); };
+        let above = 0;
+        // Equal thresholds belong to the later rank, matching scoreRankOf. Settle the score distribution before averaging.
+        for (let i = th.length - 1; i >= 0; i--) {
+          const [r, need] = th[i];
+          const p = scores.reduce((sum, score) => sum + atLeast(score, need), 0) / scores.length;
+          add(r, p - above);
+          above = p;
+        }
+        add(lowest, 1 - above);
+      }
+      const out = { points: 0, items: 0, cp: 0, sc: 0, rankDist: [...dist].sort((a, b) => b[0] - a[0]) };
+      for (const [r, p] of dist) {
+        out.points += p * eventPoints(pb, rate, pay.points.get(r) || 0);
+        out.items += p * eventItems(pay.items.get(r) || 0, ib, rate);
+        out.cp += p * (pay.cp.get(r) || 0) * rate;
+      }
+      out.sc = (out.points + out.cp * cpValue) * W.point + out.items * W.item;
+      return out;
+    };
+  }
+
+  function roomPayoff(input, chart, score, pb, ib) {
+    return rewardModel({ ...input, mode: "normal" }, chart)([score], pb, ib);
   }
 
   /**
@@ -6022,7 +6074,7 @@
     battleFromMusicData, gekisouLevelsOf, battleRates, levelIncrement, memberGekisouInc, gekisouSkillRate, gekisouSupportMatch, gekisouSupportLevelRatio, gekisouSupportTerms, comboScope,
     gekisouSupportRate, gekisouSupportJustStack, justStackShare, widenedJustRate, justWindowRows, justWindowsOf, justProfile,
     deckJustProfile, justTimeline, deckJustBoost, justSegments, snapSkillKey, snapSkillClass, skillGaps, scoreScope, roughSnapRate,
-    luckGaugeOf, luckGaugeBoost, gekisouSupportKind, comboCountOf, comboCountBoost, comboTimelineGain, comboRankScope, comboRangeCounts, rankChances, aboveChance, expectedPercent, MISSION_PT_OFFSET, gekisouSongType, gekisouSongGroups, roomPayoff, opponentLevels, gekisouRanks, gekisouKey, gekisouOut, OPPONENT_RANGE,
+    luckGaugeOf, luckGaugeBoost, gekisouSupportKind, comboCountOf, comboCountBoost, comboTimelineGain, comboRankScope, comboRangeCounts, rankChances, aboveChance, expectedPercent, MISSION_PT_OFFSET, gekisouSongType, gekisouSongGroups, roomPayoff, rewardModel, opponentLevels, gekisouRanks, gekisouKey, gekisouOut, OPPONENT_RANGE,
     arenaRule, arenaSongs, arenaPlacePoints, rankBonusPercents, arenaInput, kindProbes, deckEventBonus,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;

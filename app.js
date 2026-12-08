@@ -457,7 +457,7 @@
       : `其他 ${multi.players - 1} 人 × ${fmt(Math.round((multi.othersScore || 0) / Math.max(1, multi.players - 1)))}`;
   // The others' average levels shown beside an expected payoff with the others unknown.
   const SHOW_OTHERS = [2e6, 5e6, 1e7];
-  // Mean payoff of decks [{chart, score (all Perfect), pb, ib}] if the others' average were each of SHOW_OTHERS.
+  // Mean payoff of decks [{chart, score, samples? (all Perfect), pb, ib}] at the shown opponent levels.
   function payoffByOthers(out, decks) {
     const multi = out.input.multi;
     const base = {
@@ -468,7 +468,7 @@
       const input = { ...base, multi: { ...multi, auto: false, othersScore: avg * (multi.players - 1) } };
       let v = 0;
       for (const d of decks) {
-        const p = Engine.roomPayoff(input, d.chart, d.score, d.pb, d.ib);
+        const p = Engine.rewardModel(input, d.chart)(d.samples || [d.score], d.pb, d.ib);
         v += out.input.objective === "items" ? p.items : p.points + p.cp * (input.cpValue || 0);
       }
       return v / Math.max(1, decks.length);
@@ -815,7 +815,7 @@
     }
     // The worker measures on the replay first (progress messages by stage): COMBO count-up shares and, for the score
     // objective, snap skills; saved decks then search and simulate.
-    const STAGES = { arena: "量激奏舞台的譜面", combo: "量 COMBO 激奏數加成", rank: "量 COMBO 段的任務 pt 範圍", rates: "模擬快照技能", search: arena ? "搜尋隊伍" : "搜尋預存隊伍", simulate: arena ? "模擬隊伍" : "模擬預存隊伍" };
+    const STAGES = { arena: "量激奏舞台的譜面", combo: "量 COMBO 激奏數加成", rank: "量 COMBO 段的任務 pt 範圍", rates: "模擬快照技能", rewards: "模擬評級與活動收益", search: arena ? "搜尋隊伍" : "搜尋預存隊伍", simulate: arena ? "模擬隊伍" : "模擬預存隊伍" };
     const progress = (done, total, stage) => {
       if (btn.isConnected) btn.textContent = `${STAGES[stage] || STAGES.rates}… ${Math.floor((done / Math.max(1, total)) * 100)}%`;
     };
@@ -827,7 +827,7 @@
         const ch = await runSearch({ ...input, mode: "challenge", boosts: 200, topK: 1, compareSongs: false, perMinute: null }, ev._id);
         const best = ch.results && ch.results[0];
         if (best) {
-          cpPlan = { value: best.points / 200, rankName: best.rankName, chart: best.chart, pointBonus: best.pointBonus };
+          cpPlan = { value: (best.expectedPoints ?? best.points) / 200, rankName: best.rankName, chart: best.chart, pointBonus: best.pointBonus };
           input.cpValue = cpPlan.value;
         }
       }
@@ -933,7 +933,7 @@
       <div class="small muted">預估${out.gekisou ? "激奏" : ""}分數約 ${fmt(d.estScore)}${skillParts(d)}${
         multi && !auto ? `，房間總分約 ${fmt(d.estScore + multi.othersScore)}（${multi.players} 人）` : ""
       }</div>
-      ${auto ? `<div class="small muted">${othersLine(out, payoffByOthers(out, [{ chart: d.chart, score: d.estScore / (d.accuracy || 1), pb: d.pointBonus, ib: d.itemBonus }]))}</div>` : ""}
+      ${auto ? `<div class="small muted">${othersLine(out, payoffByOthers(out, [{ chart: d.chart, score: d.estScore / (d.accuracy || 1), samples: d.sim?.scores, pb: d.pointBonus, ib: d.itemBonus }]))}</div>` : ""}
       ${state.worker && state.replay ? `<div class="small sim" data-sim="${key}">模擬中…</div>` : ""}`;
   }
 
@@ -1044,11 +1044,11 @@
         <h2>結果</h2>
         ${note || `<p class="note">預估分數＝全 Perfect 的計分資料加上演出技能和快照技能的期望加分（發動順序每場隨機），再依準度（Perfect 率 ${s.perfectRate}%、每場斷 combo ${s.comboBreaks} 次）打折。
         ${out.snapSkills
-          ? "挑戰 Live 只有幾首歌，所以搜尋前先用整場模擬量過每種「成員×快照」組合在每首要打的譜面上的加分，配快照時一起算（和「最高分數」相同），評級不會因為快照技能估錯而差一級。"
+          ? "挑戰 Live 搜尋前先模擬快照技能的加分，再用整場模擬比較入圍的隊伍。"
           : `${out.input.mode === "challenge" ? `<span class="warn">這次沒能模擬快照技能${out.snapError ? `（${esc(out.snapError)}）` : ""}，改用粗估，評級可能差一級。</span>` : ""}
         這裡的快照技能是粗估：快照延長演出技能的秒數 ÷ 5 秒 × 那位成員的演出技能加分，和整場模擬比通常差約 ±15%，但某些譜面會高估到 1.4 倍（怪物 EXPERT，換成總分約 3%）；隨 Perfect 數疊加的分數 UP（如「鬼魅之瞳」）用譜面平均每秒音符數估算，每秒 5 個音符以上的譜面差約 ±20%（換成總分約 3% 以內）。`}
-        有斷 combo 時分數會隨斷的位置變動（斷在中段最傷），排名改用各評級機率加權的期望收益，餘裕太小、可能掉級的隊伍會排在後面。
-        「模擬分數」用 ournotes-deck 的整場模擬算出 120 種發動順序的分數（快照技能逐格計算），評級機率同時考慮發動順序和斷 combo 的位置。
+        有斷 combo 時，會依斷的位置估計分數的變動。
+        ${out.rewardError ? `<span class="warn">活動收益模擬失敗（${esc(out.rewardError)}），本次使用搜尋估計。</span>` : out.replayedRewards ? "入圍隊伍會先按每個模擬結果的評級結算，再以平均點數、道具和 CP 重新排名。" : "「模擬分數」會另算發動順序和斷 combo 的位置對評級的影響。"}
         餘裕小於 3% 的隊伍，實際可能差一級。${
           out.input.multi
             ? `<br>多人（激奏）：活動點數、道具和 CP 看的是<b>房間評級</b>（結算畫面右上角的大徽章），不是自己分數的評級。房間評級＝全房總分對照該曲的多人門檻（依人數調整）；這裡用「自己的預估分數＋${othersText(out.input.multi)}」估算。其他玩家的分數通常佔大部分，所以加成高的隊伍比綜合力高的隊伍划算。${
@@ -1310,7 +1310,7 @@
         ${big ? `有 ${big} 首歌換成該歌的最佳隊能多 3% 以上（下表標橘色），常抽到的話可以多存一隊。` : "每首歌用預存隊和用該歌最佳隊都差不到 3%，4 隊就夠了。"}</p>${
           !score && out.input.multi.auto
             ? `<p class="small">${othersLine(out, payoffByOthers(out, songs.filter((x) => x.saved.simPay).map((x) => ({
-              chart: x.saved.chart, score: x.saved.simPay.score, pb: x.saved.pointBonus, ib: x.saved.itemBonus,
+              chart: x.saved.chart, score: x.saved.simPay.score, samples: x.saved.simPay.samples, pb: x.saved.pointBonus, ib: x.saved.itemBonus,
             }))))}（預存隊，每場平均）。</p>`
             : ""
         }`
@@ -1337,7 +1337,7 @@
     const band = bandName(a.bandId);
     const lp = Engine.arenaPlacePoints(m, s.arenaTier, out.input.multi.players);
     const notes = [
-      `${esc(band)} 聯賽、${esc(arenaMissionText(a.missions))}、歌曲屬性 ${esc(arenaTypeText(a.musicType))}：music-data 只量過每首歌原本的激奏種類，所以先用模擬把這個聯賽的 ${songs.length} 首歌（各取允許的最高難度）改成今天的激奏種類重新量過（LUCK 用 16 個種子，單首的 LUCKY RUSH 加成約 ±10%，同一首歌的每支隊伍誤差相同），再搜尋和模擬。`,
+      `${esc(band)} 聯賽、${esc(arenaMissionText(a.missions))}、歌曲屬性 ${esc(arenaTypeText(a.musicType))}。先依今日規則量測這個聯賽 ${songs.length} 首歌的所有允許難度，再用模擬為每支候選隊比較各首歌的譜面。初步量測 LUCK 使用 16 個種子。`,
       `歌是從房間裡每個人選的歌一起抽，事先不知道是哪首，所以主要的隊伍依<b>全部歌的平均激奏分數</b>排名；下表也列出每首歌自己的最佳隊，抽到歌後如果來得及換隊，或自己選歌時可以參考。`,
       `激奏分數的條件：每段的名次在 ${out.input.multi.players} 人房的各名次平均、JUST 率 ${Math.round((gk ? gk.justRate : s.multiJustRate / 100) * 100)}%，依你的準度（Perfect 率 ${s.perfectRate}%、斷 combo ${s.comboBreaks} 次）打折。名次看分數高低，分數越高名次越前（${esc(arenaTierNames()[s.arenaTier] || "")} ${out.input.multi.players} 人房：${lp.map((p, i) => `第 ${i + 1} 名 ${p > 0 ? "+" : ""}${p} LP`).join("、")}）。`,
       `激奏舞台也會依房間評級發活動 pt、道具和 CP（可以用加成道具），算法和一般多人 Live 一樣。隊伍只依分數排名，下面另外列出用 ${out.input.boosts || 0} 個加成道具時平均拿到多少（房間評級照其他人分數不確定估計，只供參考）。`,
@@ -1492,7 +1492,7 @@
     const el = $("#songs");
     const s = state.settings;
     const items = out.input.objective === "items";
-    const value = (d) => (items ? d.items : d.points + (d.cpPoints || 0));
+    const value = (d) => (items ? (d.expectedItems ?? d.items) : (d.expectedPoints ?? d.points) + (d.cpPoints || 0));
     const perMin = (d) => (d.chart.lengthSec ? (value(d) * 60) / (d.chart.lengthSec + s.songOverhead) : null);
     const rows = out.songs.map((d, k) => ({ d, k, v: value(d), pm: perMin(d) }));
     const byLive = rows.slice().sort((a, b) => b.v - a.v || (b.pm || 0) - (a.pm || 0));

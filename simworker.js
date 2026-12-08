@@ -3,6 +3,7 @@
 //   {type: "mean", scoreId, gekisou, items: [{power, perf, seeds, total, from}]}: Simulate.meanScore of each -> [mean]
 //     (gekisou: Simulate.gekisouPlay, with justBoost for a deck with Just windows)
 //   {type: "samples", ...same as mean}: individual run scores of each -> [[score]]
+//   {type: "rewardScores", scoreId, power, perf, gekisou}: the full outcomes of one candidate for settlement
 //   {type: "combo", scoreId, ctx, bt: {rank, justRate}, keys, entry}: COMBO count-up shares (Simulate.comboBoostsWith)
 //   {type: "search", master: {raw, lang}, input}: one complete Engine.search (no song splitting)
 //   {type: "arena", scoreId, spec}: a chart measured with 激奏舞台's missions (Simulate.measureBattleChart) -> entry
@@ -40,12 +41,17 @@ self.onmessage = async (e) => {
     if (msg.type === "rates") {
       const out = Simulate.measureSnapJobs(s, msg.scoreId, msg.jobs, msg.gekisou, progress);
       self.postMessage({ type: "done", out: [...out] });
-    } else if (msg.type === "mean" || msg.type === "samples") {
+    } else if (msg.type === "mean" || msg.type === "samples" || msg.type === "rewardScores") {
       const g = msg.gekisou;
       const key = sk + "|" + msg.scoreId + "|" + (g ? g.ranks.join(",") + ":" + g.justRate + (g.mean ? ":" + JSON.stringify(g.mean) : "") + (g.justBoost ? ":" + JSON.stringify(g.justBoost) : "") +
         (g.rankModel ? ":" + JSON.stringify([g.rankModel.players, g.rankModel.ranges]) : "") : "");
       if (!runners.has(key)) runners.set(key, Simulate.chartRunner(s, msg.scoreId, g));
       const run = runners.get(key);
+      if (msg.type === "rewardScores") {
+        const out = Simulate.rewardScores(s, msg.scoreId, msg.power, msg.perf, g, msg.samples, run);
+        self.postMessage({ type: "done", out });
+        return;
+      }
       let runs = 0;
       const counted = (power, perf, order, seed) => {
         progress(++runs);

@@ -8,6 +8,7 @@
 // Run: node test/arena.test.js
 const fs = require("fs");
 const path = require("path");
+const vm = require("vm");
 const loadMusicData = require("./music-data.js");
 const assert = require("assert");
 const E = require("../engine.js");
@@ -73,6 +74,95 @@ assert.strictEqual(ai.objective, "score");
 assert.ok(ai.multi.auto && !ai.multi.pickSong && ai.multi.players === 5);
 assert.strictEqual(E.musicView(m, ai.musicIds[0], 99).musicType, 99);
 console.log("arena input: ok");
+
+// The production worker must measure and replay allowed difficulties on a cold calculation, reuse
+// measurements on a warm one, and keep the charts outside a narrower request out of the search.
+async function checkDifficultyWorker(sessionOf) {
+  const songId = 100043; // 暗黒天国, HARD is better than EXPERT in this arena scenario.
+  const easy = 10004300;
+  const hard = 10004302;
+  const expert = 10004303;
+  const request = {
+    type: "saved", id: 1, eventId: 4, now: now.toISOString(),
+    input: {
+      mode: "normal", objective: "score", player: roster.player, maxLevel: 25, musicIds: [songId],
+      difficulties: ["easy", "hard", "expert"], boosts: 0, members: roster.members.filter((c) => [60, 59, 58, 32, 6].includes(c.id)),
+      snaps: roster.snaps.filter((c) => [70, 63, 61, 60, 57].includes(c.id)),
+      arena: arenaOf(2), multi: { players: 5, justRate: 0.5 }, accuracy: { perfectRate: 1, breaks: 0 },
+    },
+  };
+  const chartIds = (result) => result.songs.map((row) => row.saved.chart.scoreId);
+  const worker = () => {
+    const measured = [];
+    const replayed = new Set();
+    let result;
+    const context = vm.createContext({
+      console, importScripts() {},
+      Engine: {
+        ...E, search(input) {
+          const expected = E.charts(m, perPower, input).map((c) => c.scoreId);
+          assert.deepStrictEqual([...input.battle.byScore.keys()], expected, "the search only sees the current chart scope");
+          const out = E.search(input);
+          for (const deck of (out.perSong || []).flat()) {
+            assert.deepStrictEqual(deck.chartCandidates.map((d) => d.chart.scoreId), expected, "all the song's allowed charts are replay candidates");
+          }
+          return out;
+        },
+      },
+      Simulate: {
+        ...S, loadReplay: (_url, _pointer, patch) => sessionOf(patch.missions),
+        measureBattleChart(...args) {
+          measured.push(args[1]);
+          return S.measureBattleChart(...args);
+        },
+        chartRunner(...args) {
+          replayed.add(args[1]);
+          return S.chartRunner(...args);
+        },
+      },
+      self: { postMessage(message) {
+        if (message.type === "error") throw new Error(message.message);
+        if (message.type === "saved") result = message;
+      } },
+      init: {
+        type: "init", raw, lang: "_traditionalChinese", perPower: [...perPower],
+        lengths: [...E.chartLengthsFromMusicData(md)], skillWeights: { ...skillWeights, byScore: [...skillWeights.byScore] },
+        battle, replay: {},
+      },
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../worker.js"), "utf8"), context);
+    vm.runInContext("self.onmessage({data: init})", context);
+    return { measured, replayed, async run(req) {
+      context.req = req;
+      result = null;
+      await vm.runInContext("savedDecks(req)", context);
+      assert.ok(result && result.simulated, "the worker returns a simulated result");
+      return result;
+    } };
+  };
+
+  const cold = worker();
+  const first = await cold.run(request);
+  assert.deepStrictEqual(cold.measured, [easy, hard, expert]);
+  assert.deepStrictEqual([...cold.replayed].sort(), [easy, hard, expert]);
+  assert.deepStrictEqual(Array.from(chartIds(first)), [hard], "HARD wins in the cold search");
+  const again = await cold.run({ ...request, id: 2 });
+  assert.ok(again.stats.cached && again.stats.runs === 0);
+
+  const warm = worker();
+  const narrow = { ...request, id: 3, input: { ...request.input, difficulties: ["expert"] } };
+  assert.deepStrictEqual(Array.from(chartIds(await warm.run(narrow))), [expert]);
+  assert.deepStrictEqual(warm.measured, [expert]);
+  const widened = await warm.run({ ...request, id: 4 });
+  assert.deepStrictEqual(warm.measured, [expert, easy, hard], "reuse the already-measured EXPERT chart");
+  const outcome = ({ groups, songs }) => JSON.stringify({ groups, songs });
+  assert.strictEqual(outcome(widened), outcome(first), "the cold and warmed paths give identical recommendations");
+
+  const hardOnly = { ...request, id: 5, input: { ...request.input, difficulties: ["hard"], maxLevel: 20 } };
+  assert.deepStrictEqual(Array.from(chartIds(await warm.run(hardOnly))), [hard]);
+  assert.deepStrictEqual(warm.measured, [expert, easy, hard], "the narrower chart scope needs no new measurements");
+  console.log("arena worker: all allowed charts, lower-difficulty winner, and cold/warm cache agreement OK");
+}
 
 // The event pays an arena live by the room's rank (results/IMG_0143–0153, 2026-10-29, 4 playing, room B, 10 boosts):
 // the deck's bonuses are the game's +147% / +90%, and the payoff 4322 pt / 3990 items / 250 CP.
@@ -166,6 +256,7 @@ console.log("arena input: ok");
     console.log(`  ${x.chart.scoreId}: estimate ${Math.round(est)}, simulated ${Math.round(sim)} (${((est / sim - 1) * 100).toFixed(2)}%)`);
     assert.ok(Math.abs(est / sim - 1) < 0.02);
   }
+  await checkDifficultyWorker(sessionOf);
   console.log("ok");
 })().catch((e) => {
   console.error(e);
