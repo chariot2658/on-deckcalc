@@ -153,16 +153,16 @@
    * whatever the order, so they stay in `base`. Luck ranges draw from the live's seed: the first of `seeds` is played,
    * and every score is moved by the seed mean of the no-live-skill score minus its value on that seed.
    */
-  function orderScores(session, scoreId, power, perf, gekisou) {
-    let tpl;
-    try {
-      tpl = JSON.parse(session.template(scoreId, power, FPS));
-      if (gekisou) tpl = gekisouRequest(session, tpl, scoreId, gekisou);
-    } catch (e) {
-      return null;
+  function orderScores(session, scoreId, power, perf, gekisou, replay = null) {
+    if (!replay) {
+      try {
+        replay = chartRunner(session, scoreId, gekisou);
+      } catch (e) {
+        return null;
+      }
     }
-    const run = (ps, order, seed) =>
-      scoreOf(JSON.parse(session.run(JSON.stringify({ ...tpl, performers: ps, skillOrder: order, ...(seed === undefined ? {} : { seed }) }))), gekisou);
+    const firstSeed = gekisou && gekisou.seeds ? gekisou.seeds[0] : 0;
+    const run = (ps, order, seed = firstSeed) => replay(power, ps, order, seed);
     const bare = (p) => ({ ...p, liveSkill: null, supportSkills: [] });
     let base = run(perf.map(bare), [0, 1, 2, 3, 4]);
     let shift = 0;
@@ -241,6 +241,15 @@
     const out = [];
     for (let t = from; t < runs; t++) out.push(run(power, perf, [0, 1, 2, 3, 4].map((i) => (i + t) % 5), seeds[t % seeds.length]));
     return out;
+  }
+
+  /** Ordinary skill orders are whole outcomes. LUCK and public-room comparisons sample the actual runs. */
+  function rewardScores(session, scoreId, power, perf, gekisou, samples, replay = null) {
+    const seeds = gekisou?.seeds || [0];
+    if (!samples && seeds.length < 2) return orderScores(session, scoreId, power, perf, gekisou, replay);
+    const run = replay || chartRunner(session, scoreId, gekisou);
+    const scores = sampleScores(run, power, perf, seeds, samples || seeds.length).sort((a, b) => a - b);
+    return { scores, mean: scores.reduce((a, b) => a + b, 0) / scores.length, gekisou: !!gekisou };
   }
 
   /**
@@ -917,7 +926,7 @@
   }
 
   const api = {
-    ORDERS, performers, gekisouRequest, gekisouPlay, scoreOf, orderScores, chartRunner, meanScore, sampleScores, snapSkillRates, snapSkillJobs, measureSnapJobs,
+    ORDERS, performers, gekisouRequest, gekisouPlay, scoreOf, orderScores, rewardScores, chartRunner, meanScore, sampleScores, snapSkillRates, snapSkillJobs, measureSnapJobs,
     gekisouLevelFactors, gekisouSupportLevelFactors,
     comboBoosts, comboContext, comboBoostsWith, comboRankChart, luckSeeds, loadReplay, patchDeck, openSession, battleSpec, measureBattleChart,
   };

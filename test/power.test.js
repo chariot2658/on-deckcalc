@@ -10,6 +10,16 @@ for (const t of E.TABLES) raw[t] = JSON.parse(fs.readFileSync(path.join(dir, t +
 const m = E.buildMaster(raw, "_traditionalChinese");
 const event = m.events.get(1);
 
+// An empty character-rank field represents Lv1, including for the account-wide total rank bonus.
+{
+  const ranks = Object.fromEntries([...m.characters.values()].filter((c) => !c._isNonPlayable).map((c) => [c._id, 1]));
+  ranks[1] = 11;
+  const partial = E.makeContext(m, { characterRanks: { 1: 11 } }, null, [], [], "normal");
+  const complete = E.makeContext(m, { characterRanks: ranks }, null, [], [], "normal");
+  require("assert").strictEqual(partial.totalRank, Object.values(ranks).reduce((sum, rank) => sum + rank, 0));
+  require("assert").strictEqual(partial.totalRank, complete.totalRank);
+}
+
 function power(team, player = {}, musicId = 100015, mode = "normal") {
   const members = team.map(([id, level]) => E.memberView(m, { id, level, awake: 1, rank: 1 }, player));
   const snaps = team.map(([, , sid, slv, srank]) => (sid ? E.snapView(m, { id: sid, level: slv, rank: srank || 1 }) : null));

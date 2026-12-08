@@ -20,6 +20,22 @@ const sw = E.skillWeightsFromMusicData(md);
 const roster = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "presets", "my-roster.json"), "utf8"));
 const event = m.events.get(1);
 
+// Five equal notes, with a bonus on the third and later note of an unbroken run. With two distinct breaks, three
+// notes always survive. Exactly three of the ten possible pairs of break positions leave all three consecutive.
+{
+  const master = E.buildMaster({
+    MasterLiveMusicScore: [{ _id: 1, _fullComboCount: 5 }],
+    MasterLiveComboScoreBonus: [{ _comboBonusType: 0, _requiredComboCount: 2, _bonusFactor: 0.25 }],
+  }, "_traditionalChinese");
+  const outcomes = E.playShares(master, 1, { breaks: 2 });
+  assert.ok(outcomes.every(([share]) => share === 3 / 5.75 || share === 3.25 / 5.75));
+  const once = E.accuracyFactor(master, 1, { breaks: 1 });
+  const twice = E.accuracyFactor(master, 1, { breaks: 2 });
+  assert.ok(Math.abs(twice - (0.7 * 3 + 0.3 * 3.25) / 5.75) < 0.002);
+  assert.ok(Math.abs(E.accuracyFactor(master, 1, { perfectRate: 0.9, breaks: 1.5 }) - 0.98 * (once + twice) / 2) < 1e-12);
+  assert.deepStrictEqual(E.playShares(master, 1, { breaks: 6 }), [[0, 1]]);
+}
+
 // Every live skill row of the master data has a music-data kind.
 for (const e of m.t.MasterLiveSkillEffect) assert.ok(E.skillKindOf(sw.kinds, e), "no kind for live skill effect " + e._id);
 

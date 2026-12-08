@@ -68,8 +68,8 @@ async function pipeline(objective, withReplay = true) {
     Engine: {
       plainDeck: (d) => d, charts: () => charts, gekisouSongGroups: () => [{ type: "luck", musicIds }], deckJustBoost: () => [],
       search: (input) => input.multi.pickSong ? { songCandidates: [...perSong(1), ...perSong(3)] } : grouped(input.topK === 1 ? [1] : [1, 2]),
-      roomPayoff: (_input, chart, score) => {
-        const points = chart.difficulty === "expert" ? 200 : score >= 125 ? 500 : 100;
+      rewardModel: (_input, chart) => (samples) => {
+        const points = samples.reduce((sum, score) => sum + (chart.difficulty === "expert" ? 200 : score >= 125 ? 500 : 100), 0) / samples.length;
         return { sc: points, points, items: points * 2, cp: points / 10, rankDist: [] };
       },
     },

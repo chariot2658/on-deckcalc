@@ -15,6 +15,28 @@ const perPower = E.perPowerFromMusicData(md);
 const roster = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "presets", "my-roster.json"), "utf8"));
 const event = m.events.get(1);
 
+// A fifth viable version of the same character can outscore several versions the estimate prefers on their own.
+{
+  const card = (id, level, awake = 1, rank = 1) => ({ id, level, awake, rank, skillLevel: 1 });
+  const others = [57, 58, 59, 60].map((id) => card(id, 50));
+  const variants = [card(6, 70, 5, 5), card(31, 24), card(78, 24), card(56, 1), card(73, 1)];
+  const input = {
+    master: m, mode: "normal", objective: "score", player: {}, snaps: [],
+    perPowerByScore: perPower, skillWeights: E.skillWeightsFromMusicData(md), musicIds: [100037],
+    difficulties: ["expert"], topK: variants.length,
+  };
+  const scores = variants.map((variant) => E.search({ ...input, members: [...others, variant] }).results[0].score);
+  const together = E.search({ ...input, members: [...others, ...variants] }).results;
+  assert.deepStrictEqual(together.map((d) => d.score), scores.sort((a, b) => b - a));
+}
+
+// Challenge reward measurement must include slower-scoring difficulties, which can earn the same rank in less time.
+{
+  const musicIds = m.t.MasterChallengeMusic.filter((row) => row._eventId === event._id).map((row) => row._liveMusicId);
+  const input = { master: m, mode: "challenge", event, objective: "items", members: [], snaps: [], perPowerByScore: perPower, musicIds };
+  assert.deepStrictEqual(E.scoreScope(input).scoreIds, E.charts(m, perPower, { musicIds }).map((c) => c.scoreId));
+}
+
 // Event point and item formulas against the result screens (3 boosts, rank C).
 const pay = E.payoff(m, event, "normal");
 const rate = E.boostRate(m, "normal", 3);
