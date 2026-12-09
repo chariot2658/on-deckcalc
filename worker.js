@@ -345,13 +345,105 @@ const randomRoom = (input) => !!(input.mode === "normal" && input.multi && input
 async function search(msg) {
   try {
     const started = Date.now();
+    if (msg.input && msg.input.skip) {
+      const event = master.events.get(msg.eventId) || null;
+      if (msg.input.skipRank > 0) {
+        const out = Engine.searchSkip({ ...msg.input, master, event });
+        self.postMessage({
+          type: "result", id: msg.id, error: out.error || null, results: (out.results || []).map(slimResult),
+          songs: [], rate: out.rate, gekisou: null, random: false, skip: true, skipRank: out.skipRank,
+          stats: { ...out.stats, ms: Date.now() - started },
+          snapSkills: false, snapError: null, rewardError: null, replayedRewards: false, measuredSongs: null,
+        });
+        return;
+      }
+      let recIn = {
+        ...msg.input, master, event, perPowerByScore: perPower, skillWeights, battle: null,
+        lengthByScore: lengths, now: new Date(msg.now),
+        mode: msg.input.mode === "challenge" ? "challenge" : "normal",
+        objective: "score", multi: null, perMinute: null, boosts: 0, cpValue: 0,
+        skip: false, musicIds: null, compareSongs: true, topK: 1,
+      };
+      let snapError = null;
+      try {
+        ({ input: recIn } = await scoreInput(recIn, msg.id, false, null, true));
+      } catch (err) {
+        session = null;
+        snapError = String((err && err.message) || err);
+        console.warn("snap skill rates unavailable", err);
+      }
+      const recOut = Engine.search({ ...recIn, compareSongs: true, topK: 1 });
+      if (recOut.error || !recOut.results.length) {
+        self.postMessage({
+          type: "result", id: msg.id, error: recOut.error || "no-charts", results: [], songs: [],
+          skip: true, skipAuto: true, stats: { ...(recOut.stats || {}), ms: Date.now() - started },
+        });
+        return;
+      }
+      const cands = (recOut.songs && recOut.songs.length ? recOut.songs : recOut.results)
+        .slice()
+        .sort((a, b) => Engine.rankProgress(b.chart.thresholds, b.estScore) - Engine.rankProgress(a.chart.thresholds, a.estScore))
+        .slice(0, 3);
+      let recordDeck = cands[0];
+      let maxAllPerfectRank = null;
+      let meanAllPerfectRank = null;
+      if (replay) {
+        try {
+          const s = await replaySession();
+          const simCands = cands.map((cand) => {
+            const members = cand.members.map((v) => ({ id: v.id, skillLevel: v.liveSkillLevel, gekisouSkillLevel: v.gekisouSkillLevel }));
+            const snaps = cand.snaps.map((x) => (x ? { id: x.id, rank: x.rank } : null));
+            const sim = simulateDeck(s, cand.chart.scoreId, cand.displayPower, members, snaps, null);
+            const p = Engine.rewardModel({ ...recIn, objective: "points" }, cand.chart)(sim.scores, 0, 0);
+            const rs = rankSummary(p.rankDist);
+            const chanceAtLeast = rs.rankDist.filter((x) => x.rank >= rs.rank).reduce((a, x) => a + x.p, 0);
+            const rate = (sim.mean * cand.accuracy) / cand.power;
+            const nx = cand.chart.thresholds.filter(([r]) => r > rs.rank).sort((a, b) => a[0] - b[0])[0];
+            return {
+              ...cand, sim, ...rs, chanceAtLeast,
+              nextRank: nx ? nx[0] : null,
+              nextRankName: nx ? Engine.RANK_NAMES[nx[0]] || String(nx[0]) : null,
+              nextNeedDisplayPower: nx && rate > 0 ? Math.ceil(nx[1] / rate) : null,
+              maxAllPerfectRank: Engine.scoreRankOf(cand.chart.thresholds, sim.scores[sim.scores.length - 1]),
+              meanAllPerfectRank: Engine.scoreRankOf(cand.chart.thresholds, sim.mean),
+            };
+          });
+          simCands.sort((a, b) =>
+            b.rank - a.rank ||
+            b.chanceAtLeast - a.chanceAtLeast ||
+            Engine.rankProgress(b.chart.thresholds, b.sim.mean * b.accuracy) - Engine.rankProgress(a.chart.thresholds, a.sim.mean * a.accuracy),
+          );
+          recordDeck = simCands[0];
+          maxAllPerfectRank = recordDeck.maxAllPerfectRank;
+          meanAllPerfectRank = recordDeck.meanAllPerfectRank;
+        } catch (err) {
+          session = null;
+          console.warn("auto skip record simulation unavailable", err);
+        }
+      }
+      const achievedRank = recordDeck.rank || 2;
+      const effectiveRank = Math.max(3, achievedRank);
+      const unplayedFallback = achievedRank < 3;
+      const skipOut = Engine.searchSkip({ ...msg.input, master, event, skipRank: effectiveRank });
+      self.postMessage({
+        type: "result", id: msg.id, error: skipOut.error || null,
+        results: (skipOut.results || []).map(slimResult),
+        songs: [], rate: skipOut.rate, gekisou: null, random: false,
+        skip: true, skipRank: effectiveRank, skipAuto: true, unplayedFallback,
+        recordDeck: slimResult(recordDeck),
+        maxAllPerfectRank, meanAllPerfectRank,
+        stats: { ...skipOut.stats, ms: Date.now() - started },
+        snapSkills: !!recIn.snapSkill, snapError, rewardError: null, replayedRewards: false, measuredSongs: null,
+      });
+      return;
+    }
     let input = await engineInput(msg);
     let approx = [];
     let snapError = null;
-    // Points and items in a challenge live (its few songs) also take measured snap skill rates, in place of
+    // Points and items in a challenge live or try live (its few songs) also take measured snap skill rates, in place of
     // roughSnapRate's estimate: the rank decides the payoff and decks sit within 1–3% of SS, where the estimate's error
     // (1.37× the replay on 怪物 EXPERT, 2026-11-07) showed an S deck as SS. Without them the search keeps the estimate.
-    if (input.objective === "score" || input.mode === "challenge") {
+    if (input.objective === "score" || input.mode === "challenge" || input.mode === "try") {
       try {
         ({ input, approx } = await scoreInput(input, msg.id, randomRoom(input)));
       } catch (err) {
@@ -367,7 +459,7 @@ async function search(msg) {
     const random = randomRoom(input);
     const scoreReplay = input.objective === "score" && input.snapSkill && gekisouOn(input) && !randomRoom(input);
     const topK = input.topK || 5;
-    const smallScope = input.mode === "challenge" || (input.musicIds && input.musicIds.length <= 4);
+    const smallScope = input.mode === "challenge" || input.mode === "try" || (input.musicIds && input.musicIds.length <= 4);
     const opts = eventReplay ? {
       ...input, replayPayoff: true, topK: Math.max(random ? SAVED_POOL : REPLAY_POOL, topK), compareSongs: input.compareSongs || smallScope,
       songTopK: smallScope ? REPLAY_POOL : 4, chartCandidateMargin: input.perMinute || smallScope ? 1 : 0.10,
@@ -455,7 +547,7 @@ function settleDeck(input, d, sim, pay) {
   const next = {
     ...d, sim, ...rankSummary(p.rankDist), expectedPoints: p.points, expectedItems: p.items, expectedCp: p.cp,
     points: Math.round(p.points), items: Math.round(p.items), cp: Math.round(p.cp),
-    cpPoints: p.cp * (input.mode === "challenge" ? 0 : input.cpValue || 0), score: p.sc / (d.minutes || 1),
+    cpPoints: p.cp * (input.mode === "normal" && Engine.eventHasChallenge(input.event) ? input.cpValue || 0 : 0), score: p.sc / (d.minutes || 1),
   };
   const multi = input.mode === "normal" && input.multi;
   if (!(multi && multi.auto)) {
@@ -598,7 +690,7 @@ const SCORE_MARGIN = 0.97;
 // the songs left unmeasured. `every`: every song is played (a public room's random song), on one chart each. Progress
 // goes to the page as {type: "progress", id, stage: "rates", done, total}. `pool`: helpers (helperPool) to measure on, or
 // null for helpers of its own.
-async function scoreInput(base, id, every, pool = null) {
+async function scoreInput(base, id, every, pool = null, rankByProgress = false) {
   if (!replay) return { input: base, approx: [] };
   let input = base;
   let approx = [];
@@ -606,15 +698,21 @@ async function scoreInput(base, id, every, pool = null) {
   const cx = gekisouCtx(base);
   const battle = cx.battle;
   const gk = multi && battle && battle.power ? Engine.battleRates(battle, Engine.gekisouRanks(multi), multi.justRate) : null;
-  if (!every && base.mode !== "challenge" && !(base.musicIds && base.musicIds.length)) {
+  if (!every && base.mode !== "challenge" && base.mode !== "try" && !(base.musicIds && base.musicIds.length)) {
     const pre = Engine.search({ ...base, compareSongs: true, topK: 1 });
     if (pre.error || !pre.songs.length) return { input: base, approx: [] };
     // The live skill weights of the live played (with Gekisou, at its rank and Just rate).
     const sw = gk ? { kinds: battle.kinds, byScore: gk.weights, noteRate: skillWeights && skillWeights.noteRate } : skillWeights;
     const rough = new Map(pre.songs.map((d) => [d, d.score * (1 + (Engine.roughSnapRate(master, d.members, d.snaps, d.chart.scoreId, sw) * d.accuracy) / d.scoreRate)]));
-    const ranked = pre.songs.slice().sort((a, b) => rough.get(b) - rough.get(a));
-    const top = rough.get(ranked[0]);
-    const picked = ranked.filter((d) => rough.get(d) >= top * SCORE_MARGIN).slice(0, SCORE_SONGS).map((d) => d.chart.musicId);
+    let picked;
+    if (rankByProgress) {
+      const ranked = pre.songs.slice().sort((a, b) => Engine.rankProgress(b.chart.thresholds, rough.get(b)) - Engine.rankProgress(a.chart.thresholds, rough.get(a)));
+      picked = ranked.slice(0, 5).map((d) => d.chart.musicId);
+    } else {
+      const ranked = pre.songs.slice().sort((a, b) => rough.get(b) - rough.get(a));
+      const top = rough.get(ranked[0]);
+      picked = ranked.filter((d) => rough.get(d) >= top * SCORE_MARGIN).slice(0, SCORE_SONGS).map((d) => d.chart.musicId);
+    }
     input = { ...base, musicIds: picked };
     approx = pre.songs.filter((d) => !picked.includes(d.chart.musicId));
   }
