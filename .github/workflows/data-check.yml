@@ -134,6 +134,10 @@ jobs:
         if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
         working-directory: deckcalc
         run: node test/arena.test.js
+      - name: try-skip.test.js（試煉演出活動與跳過模式）
+        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
+        working-directory: deckcalc
+        run: node test/try-skip.test.js
 
       # Remembered whether the tests passed or not, so a failure mails once per combination, not hourly.
       - name: 記下測過的資料

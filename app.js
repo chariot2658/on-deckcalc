@@ -48,6 +48,8 @@
     arenaLeague: 1,
     arenaTier: 1,
     arenaPlayers: 5,
+    skip: false,
+    skipRank: 0, // 0 = auto, 2(D)..7(SS)
   };
 
   // Profiles (設定檔) each keep their own settings (region included), roster and backup reminder, under
@@ -309,7 +311,33 @@
   async function runSearch(input, eventId, onProgress) {
     const now = Date.now();
     if (!state.worker) {
-      const out = Engine.search({ ...input, master: state.master, event: state.master.events.get(eventId), perPowerByScore: state.perPower, skillWeights: state.skillWeights, battle: state.battle, lengthByScore: state.lengths, now: new Date(now) });
+      const event = state.master.events.get(eventId);
+      if (input.skip) {
+        if (input.skipRank > 0) {
+          const out = Engine.searchSkip({ ...input, master: state.master, event });
+          return { error: out.error, stats: out.stats, rate: out.rate, gekisou: null, random: false, skip: true, skipRank: out.skipRank, results: (out.results || []).map(Engine.plainDeck), songs: [] };
+        }
+        const recOut = Engine.search({
+          ...input, master: state.master, event, perPowerByScore: state.perPower, skillWeights: state.skillWeights, battle: null,
+          lengthByScore: state.lengths, now: new Date(now), objective: "score", multi: null, perMinute: null, boosts: 0, cpValue: 0,
+          skip: false, musicIds: null, compareSongs: true, topK: 1,
+        });
+        if (recOut.error || !recOut.results.length) {
+          return { error: recOut.error || "no-charts", stats: recOut.stats, results: [], songs: [], skip: true, skipAuto: true };
+        }
+        const cands = recOut.songs && recOut.songs.length ? recOut.songs : recOut.results;
+        const recordDeck = cands.slice().sort((a, b) => Engine.rankProgress(b.chart.thresholds, b.estScore) - Engine.rankProgress(a.chart.thresholds, a.estScore))[0];
+        const achievedRank = recordDeck.rank || 2;
+        const effectiveRank = Math.max(3, achievedRank);
+        const out = Engine.searchSkip({ ...input, master: state.master, event, skipRank: effectiveRank });
+        return {
+          error: out.error, stats: out.stats, rate: out.rate, gekisou: null, random: false,
+          skip: true, skipRank: effectiveRank, skipAuto: true, unplayedFallback: achievedRank < 3,
+          recordDeck: Engine.plainDeck(recordDeck), maxAllPerfectRank: null, meanAllPerfectRank: null,
+          results: (out.results || []).map(Engine.plainDeck), songs: [],
+        };
+      }
+      const out = Engine.search({ ...input, master: state.master, event, perPowerByScore: state.perPower, skillWeights: state.skillWeights, battle: state.battle, lengthByScore: state.lengths, now: new Date(now) });
       return { error: out.error, stats: out.stats, rate: out.rate, gekisou: out.gekisou, random: !!out.random, results: out.results.map(Engine.plainDeck), songs: (out.songs || []).map(Engine.plainDeck) };
     }
     await state.workerReady;
@@ -436,8 +464,10 @@
         <td class="num tag-item">${range(vals[1])}</td>
         <td class="num tag-param">${range(vals[2])}</td></tr>`)
       .join("");
+    const hasTry = Engine.eventHasTry(state.master, ev);
+    const paramScope = hasTry ? "只在試煉樂曲反映在綜合力與分數上" : "只在挑戰 Live 反映在遊戲顯示的綜合力與分數上（已驗證）";
     return `<table class="rules"><thead><tr><th>對象</th><th>條件</th><th>活動點數</th><th>活動道具</th><th>數值</th></tr></thead><tbody>${body}</tbody></table>
-      <p class="note">數值是覺醒／開放上限 1 → 5 的加成，同一張卡符合多個條件時會疊加。成員卡的加成決定活動點數，快照的加成決定活動道具（已用遊戲結算畫面驗證）。「數值」加成只在挑戰 Live 反映在遊戲顯示的綜合力與分數上（已驗證），一般 Live 預設不計入。</p>`;
+      <p class="note">數值是覺醒／開放上限 1 → 5 的加成，同一張卡符合多個條件時會疊加。成員卡的加成決定活動點數，快照的加成決定活動道具（已用遊戲結算畫面驗證）。「數值」加成${paramScope}，一般 Live 預設不計入。</p>`;
   }
 
   // --- calc tab ---
@@ -485,16 +515,32 @@
       el.innerHTML = `<div class="panel">目前的資料裡沒有活動。</div>`;
       return;
     }
+    const hasChallenge = Engine.eventHasChallenge(ev);
+    const hasTry = Engine.eventHasTry(state.master, ev);
+    if (s.mode === "challenge" && !hasChallenge) {
+      s.mode = hasTry ? "try" : "normal";
+      saveSettings();
+    } else if (s.mode === "try" && !hasTry) {
+      s.mode = hasChallenge ? "challenge" : "normal";
+      saveSettings();
+    }
     const ownedM = Object.keys(state.roster.members).length;
     const ownedS = Object.keys(state.roster.snaps).length;
     const evOpts = events()
       .map((e) => `<option value="${e._id}" ${e._id === ev._id ? "selected" : ""}>${esc(eventName(e))}（${esc(e._startAt)}）</option>`)
       .join("");
-    const challengeSongs = state.master.t.MasterChallengeMusic.filter((r) => r._eventId === ev._id).map((r) => musicTitle(r._liveMusicId));
+    const challengeSongs = (Engine.eventSpecialSongs(state.master, ev, "challenge") || []).map((r) => musicTitle(r.musicId));
+    const tryRows = Engine.eventSpecialSongs(state.master, ev, "try") || [];
+    const tryTypes = [...new Set(tryRows.map((r) => r.musicType).filter(Boolean))];
+    const tryTypeNote = tryTypes.length === 1 ? `（全屬性視為${typeName(tryTypes[0])}）` : "";
+    const specialSongsText = hasTry ? tryRows.map((r) => musicTitle(r.musicId)).join("、") + tryTypeNote : challengeSongs.join("、");
     const randomSong = randomSongOf(s);
     const saved = savedOf(s);
     const arena = s.mode === "arena";
     const score = s.objective === "score";
+    const canSkip = (s.mode === "normal" || s.mode === "challenge") && !score;
+    const isSkip = canSkip && !!s.skip;
+    const isManualSkip = isSkip && s.skipRank > 0;
     const knownOpp = s.multiOpponents === "known";
     const diffChips = Object.keys(DIFF_NAMES)
       .map((d) => `<label><input type="checkbox" name="diff" value="${d}" ${s.difficulties.includes(d) ? "checked" : ""}>${DIFF_NAMES[d]}</label>`)
@@ -506,7 +552,7 @@
           <label class="field"><span>活動</span><select id="event">${evOpts}</select></label>
           <div class="field"><span>期間</span><div>${esc(ev._startAt)} ～ ${esc(ev._endAt)}</div></div>
           <div class="field"><span>活動曲</span><div>${esc(musicTitle(ev._musicId))}</div></div>
-          <div class="field"><span>挑戰 Live 曲目</span><div>${esc(challengeSongs.join("、") || "—")}</div></div>
+          <div class="field"><span>${hasTry ? "試煉樂曲" : "挑戰 Live 曲目"}</span><div>${esc(specialSongsText || "—")}</div></div>
         </div>
         <h3>活動加成</h3>
         ${renderRules(ev)}
@@ -518,7 +564,8 @@
           <div class="field"><span>模式</span>
             <div class="chips">
               <label><input type="radio" name="mode" value="normal" ${s.mode === "normal" ? "checked" : ""}>一般 Live</label>
-              <label><input type="radio" name="mode" value="challenge" ${s.mode === "challenge" ? "checked" : ""}>挑戰 Live</label>
+              ${hasChallenge ? `<label><input type="radio" name="mode" value="challenge" ${s.mode === "challenge" ? "checked" : ""}>挑戰 Live</label>` : ""}
+              ${hasTry ? `<label title="試煉演出活動專用課題曲：消耗 LIVE BOOST（火），會套用活動的「數值」加成，曲目屬性以活動指定為準"><input type="radio" name="mode" value="try" ${s.mode === "try" ? "checked" : ""}>試煉樂曲</label>` : ""}
               <label title="排位對戰（撃奏アリーナ）：依樂團分聯賽，只能用該樂團的成員，每天換激奏種類和歌曲屬性"><input type="radio" name="mode" value="arena" ${arena ? "checked" : ""}>激奏舞台</label>
             </div>
           </div>
@@ -529,33 +576,36 @@
               <label title="不看活動點數和道具，只找分數最高的隊伍（衝分數、排行榜用）"><input type="radio" name="objective" value="score" ${score ? "checked" : ""}>最高分數</label>
             </div>
           </div>
-          <label class="field" ${score && !saved && !arena ? "" : "hidden"} title="${s.mode === "challenge" ? "挑戰 Live 每首挑戰曲各有分數排行榜（記錄各難度中最高的一次）" : "不選就從全部歌曲裡找分數最高的"}"><span>歌曲</span>
+          <label class="field" ${score && !saved && !arena ? "" : "hidden"} title="${s.mode === "challenge" ? "挑戰 Live 每首挑戰曲各有分數排行榜（記錄各難度中最高的一次）" : s.mode === "try" ? "試煉樂曲只從活動指定的試煉曲裡挑選" : "不選就從全部歌曲裡找分數最高的"}"><span>歌曲</span>
             <select id="scoreSong">${scoreSongOptions(s, ev)}</select></label>
-          <label class="field" ${(s.mode === "normal" && !score) || arena ? "" : "hidden"}><span>加成道具（LB）用量</span>
+          <label class="field" ${((s.mode === "normal" || s.mode === "try") && !score) || arena ? "" : "hidden"}><span>加成道具（LB）用量</span>
             <input type="number" id="boosts" min="0" max="10" value="${s.boosts}"></label>
-          <div class="field" ${s.mode === "normal" ? "" : "hidden"}><span>遊玩方式</span>
+          <div class="field" ${s.mode === "normal" || (s.mode === "challenge" && !score) ? "" : "hidden"}><span>遊玩方式</span>
             <div class="chips">
-              <label><input type="radio" name="multi" value="solo" ${s.multi ? "" : "checked"}>單人</label>
-              <label><input type="radio" name="multi" value="multi" ${s.multi ? "checked" : ""}>多人（激奏）</label>
+              <label><input type="radio" name="multi" value="solo" ${!isSkip && !(s.mode === "normal" && s.multi) ? "checked" : ""}>單人</label>
+              ${s.mode === "normal" ? `<label><input type="radio" name="multi" value="multi" ${!isSkip && s.multi ? "checked" : ""}>多人（激奏）</label>` : ""}
+              ${canSkip ? `<label title="Ver.1.2.0 起跳過改為依「該曲歷史最高分數等級」結算（未玩過為 C、挑戰演出每期重置），建議先用高分隊手動打過，再切純最高加成隊跳過"><input type="radio" name="multi" value="skip" ${isSkip ? "checked" : ""}>跳過（純最高加成）</label>` : ""}
             </div>
           </div>
-          <label class="field" ${s.mode === "normal" && s.multi ? "" : "hidden"}><span>房間人數</span>
+          <label class="field" ${isSkip ? "" : "hidden"} title="自動：依目前卡組與準度計算最高可達評級，並列出開紀錄隊；手動（SS～D）：直接依指定歷史最高評級計算純加成跳過隊"><span>該曲歷史最高評級</span>
+            <select id="skipRank"><option value="0" ${!s.skipRank ? "selected" : ""}>自動（依目前卡組計算）</option>${[7, 6, 5, 4, 3, 2].map((r) => `<option value="${r}" ${r === s.skipRank ? "selected" : ""}>${RANK_LABEL[r]}</option>`).join("")}</select></label>
+          <label class="field" ${s.mode === "normal" && s.multi && !isSkip ? "" : "hidden"}><span>房間人數</span>
             <input type="number" id="multiPlayers" min="2" max="5" value="${s.multiPlayers}" style="width:70px"></label>
-          <div class="field" ${s.mode === "normal" && s.multi ? "" : "hidden"} title="${esc(OPPONENTS_HELP)}"><span>對手</span>
+          <div class="field" ${s.mode === "normal" && s.multi && !isSkip ? "" : "hidden"} title="${esc(OPPONENTS_HELP)}"><span>對手</span>
             <div class="chips">
               <label><input type="radio" name="multiOpponents" value="auto" ${knownOpp ? "" : "checked"}>不確定（自動）</label>
               <label><input type="radio" name="multiOpponents" value="known" ${knownOpp ? "checked" : ""}>我知道大概</label>
             </div>
           </div>
-          <label class="field" ${s.mode === "normal" && s.multi && knownOpp && !score ? "" : "hidden"} title="結算畫面右邊其他玩家分數的平均"><span>其他玩家平均分數</span>
+          <label class="field" ${s.mode === "normal" && s.multi && !isSkip && knownOpp && !score ? "" : "hidden"} title="結算畫面右邊其他玩家分數的平均"><span>其他玩家平均分數</span>
             <input type="number" id="multiOthersAvg" min="0" step="100000" value="${s.multiOthersAvg}" style="width:120px"></label>
-          <label class="field" ${s.mode === "normal" && s.multi && knownOpp ? "" : "hidden"} title="激奏的三段任務（連擊／幸運／JUST）各自在房間裡排名，名次越前，該段分數的加成越高（依歌曲，第 1 名 +250%～+370%，第 4、5 名 +100%～+170%）"><span>激奏每段的名次</span>
+          <label class="field" ${s.mode === "normal" && s.multi && !isSkip && knownOpp ? "" : "hidden"} title="激奏的三段任務（連擊／幸運／JUST）各自在房間裡排名，名次越前，該段分數的加成越高（依歌曲，第 1 名 +250%～+370%，第 4、5 名 +100%～+170%）"><span>激奏每段的名次</span>
             <select id="multiGekisouRank">${range(1, 5).map((r) => `<option value="${r}" ${r === s.multiGekisouRank ? "selected" : ""}>第 ${r} 名</option>`).join("")}</select></label>
           <label class="field" ${arena ? "" : "hidden"}><span>房間人數</span>
             <input type="number" id="arenaPlayers" min="2" max="5" value="${s.arenaPlayers}" style="width:70px"></label>
-          <label class="field" ${(s.mode === "normal" && s.multi) || arena ? "" : "hidden"} title="JUST 激奏區間裡打出 JUST 的比例（其餘當 PERFECT）。JUST 一個音符算 230%，PERFECT 算 100%"><span>JUST 區間的 JUST 率（%）</span>
+          <label class="field" ${(s.mode === "normal" && s.multi && !isSkip) || arena ? "" : "hidden"} title="JUST 激奏區間裡打出 JUST 的比例（其餘當 PERFECT）。JUST 一個音符算 230%，PERFECT 算 100%"><span>JUST 區間的 JUST 率（%）</span>
             <input type="number" id="multiJustRate" min="0" max="100" step="5" value="${s.multiJustRate}" style="width:80px"></label>
-          <div class="field" ${s.mode === "normal" && s.multi ? "" : "hidden"} title="公開自由對戰的歌是抽出來的（自己選的歌也只是加入抽選），但抽完歌後約 10 秒內還能換成存好的編組：預存隊伍依激奏區間的種類各找一隊。一隊打全部＝不換隊，依所有歌的平均排名。私人房可以指定歌曲，就和單人一樣選最好的歌"><span>激奏的歌</span>
+          <div class="field" ${s.mode === "normal" && s.multi && !isSkip ? "" : "hidden"} title="公開自由對戰的歌是抽出來的（自己選的歌也只是加入抽選），但抽完歌後約 10 秒內還能換成存好的編組：預存隊伍依激奏區間的種類各找一隊。一隊打全部＝不換隊，依所有歌的平均排名。私人房可以指定歌曲，就和單人一樣選最好的歌"><span>激奏的歌</span>
             <div class="chips">
               <label><input type="radio" name="multiSong" value="saved" ${saved ? "checked" : ""}>預存隊伍（公開房）</label>
               ${score ? "" : `<label><input type="radio" name="multiSong" value="random" ${randomSong ? "checked" : ""}>一隊打全部（公開房）</label>`}
@@ -564,19 +614,19 @@
           </div>
           <label class="field" ${s.mode === "challenge" && !score ? "" : "hidden"}><span>消耗挑戰點數</span>
             <select id="cp">${[200, 400, 800, 1600].map((v) => `<option ${v === s.cp ? "selected" : ""}>${v}</option>`).join("")}</select></label>
-          <label class="field"><span>可穩定打的最高等級</span><input type="number" id="maxLevel" min="1" max="40" value="${s.maxLevel}"></label>
-          <label class="field" title="結算畫面的 PERFECT ÷ 全部判定"><span>平常的 Perfect 率（%）</span>
+          <label class="field" ${isManualSkip ? "hidden" : ""}><span>可穩定打的最高等級</span><input type="number" id="maxLevel" min="1" max="40" value="${s.maxLevel}"></label>
+          <label class="field" ${isManualSkip ? "hidden" : ""} title="結算畫面的 PERFECT ÷ 全部判定"><span>平常的 Perfect 率（%）</span>
             <input type="number" id="perfectRate" min="50" max="100" step="0.1" value="${s.perfectRate}" style="width:80px"></label>
-          <label class="field" title="斷 combo 的只有 MISS 和 BAD（GOOD 不會斷）。斷在曲子中段最傷，可能少 6~7% 分數"><span>每場斷 combo 次數（MISS＋BAD）</span>
+          <label class="field" ${isManualSkip ? "hidden" : ""} title="斷 combo 的只有 MISS 和 BAD（GOOD 不會斷）。斷在曲子中段最傷，可能少 6~7% 分數"><span>每場斷 combo 次數（MISS＋BAD）</span>
             <input type="number" id="comboBreaks" min="0" max="20" step="0.5" value="${s.comboBreaks}" style="width:80px"></label>
-          <div class="field"><span>難度</span><div class="chips">${diffChips}</div></div>
-          <div class="field" ${randomSong || saved || score || arena ? "hidden" : ""}><span>選歌</span>
+          <div class="field" ${isManualSkip ? "hidden" : ""}><span>難度</span><div class="chips">${diffChips}</div></div>
+          <div class="field" ${randomSong || saved || score || arena || isSkip ? "hidden" : ""}><span>選歌</span>
             <div class="chips">
               <label><input type="radio" name="songPick" value="live" ${s.songPick !== "minute" ? "checked" : ""}>每場收益最高</label>
               <label><input type="radio" name="songPick" value="minute" ${s.songPick === "minute" ? "checked" : ""}>每分鐘收益最高</label>
             </div>
           </div>
-          <label class="field" ${s.songPick === "minute" && !randomSong && !saved && !score && !arena ? "" : "hidden"}><span>每場額外時間（載入＋結算，秒）</span>
+          <label class="field" ${s.songPick === "minute" && !randomSong && !saved && !score && !arena && !isSkip ? "" : "hidden"}><span>每場額外時間（載入＋結算，秒）</span>
             <input type="number" id="pickOverhead" min="0" max="300" value="${s.songOverhead}" style="width:80px"></label>
         </div>
         <div class="row" style="margin-top:12px">
@@ -619,10 +669,22 @@
       saveSettings();
     };
     el.querySelectorAll("input[name=multi]").forEach((r) => (r.onchange = () => {
-      s.multi = r.value === "multi";
+      if (r.value === "skip") {
+        s.skip = true;
+        s.multi = false;
+      } else {
+        s.skip = false;
+        s.multi = r.value === "multi";
+      }
       saveSettings();
       renderCalc();
     }));
+    $("#skipRank").onchange = (e) => {
+      const v = Math.round(Number(e.target.value));
+      s.skipRank = v === 0 ? 0 : clamp(v, 2, 7);
+      saveSettings();
+      renderCalc();
+    };
     el.querySelectorAll("input[name=multiSong]").forEach((r) => (r.onchange = () => {
       s.multiSong = r.value;
       // A private room's players are usually known; a public room's are not.
@@ -698,13 +760,14 @@
   // savedDecks; "random": one deck for every song, Engine.search multi without pickSong), a private room picks it. The
   // score objective has no one-deck mode. null for other lives.
   const multiSongOf = (s) => {
-    if (s.mode !== "normal" || !s.multi) return null;
+    if (s.mode !== "normal" || !s.multi || s.skip) return null;
     if (s.multiSong === "pick") return "pick";
     return s.multiSong === "random" && s.objective !== "score" ? "random" : "saved";
   };
   const randomSongOf = (s) => multiSongOf(s) === "random";
   const savedOf = (s) => multiSongOf(s) === "saved";
-  const runLabel = (s) => (s.mode === "arena" ? "計算激奏舞台隊伍" : savedOf(s) ? "計算預存隊伍" : "計算最佳配隊");
+  const isSkipOf = (s) => (s.mode === "normal" || s.mode === "challenge") && s.objective !== "score" && !!s.skip;
+  const runLabel = (s) => (s.mode === "arena" ? "計算激奏舞台隊伍" : isSkipOf(s) ? "計算跳過隊伍（純最高加成）" : savedOf(s) ? "計算預存隊伍" : "計算最佳配隊");
 
   // 激奏舞台: the chosen league's rule (Engine.arenaRule) now and on the coming days, the songs and owned members it
   // allows, and the arena pt of each place at the chosen rank group and room size.
@@ -752,11 +815,12 @@
   // The score objective's song list: a challenge live's songs (each has its own score ranking), or every song released.
   function scoreSongOptions(s, ev) {
     const now = new Date();
-    const ids = s.mode === "challenge"
-      ? state.master.t.MasterChallengeMusic.filter((r) => r._eventId === ev._id).map((r) => r._liveMusicId)
+    const special = Engine.eventSpecialSongs(state.master, ev, s.mode);
+    const ids = special
+      ? special.map((r) => r.musicId)
       : state.master.t.MasterLiveMusic.filter((mu) => !mu._startAt || Engine.parseTime(mu._startAt) <= now)
         .sort((a, b) => b._id - a._id).map((mu) => mu._id);
-    const all = s.mode === "challenge" ? `全部挑戰曲（${ids.length} 首）` : "全部歌曲（自動挑選）";
+    const all = s.mode === "challenge" ? `全部挑戰曲（${ids.length} 首）` : s.mode === "try" ? `全部試煉曲（${ids.length} 首）` : "全部歌曲（自動挑選）";
     return `<option value="0">${esc(all)}</option>` +
       ids.map((id) => `<option value="${id}" ${id === s.scoreSong ? "selected" : ""}>${esc(musicTitle(id))}</option>`).join("");
   }
@@ -777,10 +841,12 @@
       btn.textContent = runLabel(s);
       return;
     }
+    const hasChallenge = Engine.eventHasChallenge(ev);
     const score = s.objective === "score" || arena;
-    const saved = savedOf(s) || arena;
-    const challengeSongs = state.master.t.MasterChallengeMusic.filter((r) => r._eventId === ev._id).map((r) => r._liveMusicId);
-    const scoreSong = score && !saved && s.scoreSong && (s.mode !== "challenge" || challengeSongs.includes(s.scoreSong)) ? s.scoreSong : 0;
+    const isSkip = !arena && isSkipOf(s);
+    const saved = !isSkip && (savedOf(s) || arena);
+    const specialSongs = (Engine.eventSpecialSongs(state.master, ev, s.mode) || []).map((r) => r.musicId);
+    const scoreSong = score && !saved && s.scoreSong && (!specialSongs.length || specialSongs.includes(s.scoreSong)) ? s.scoreSong : 0;
     const input = {
       mode: s.mode,
       members: Object.entries(state.roster.members).map(([id, o]) => ({
@@ -794,15 +860,17 @@
       boosts: score ? 0 : s.mode === "challenge" ? s.cp : s.boosts,
       objective: s.objective,
       topK: s.topK,
-      compareSongs: true,
+      compareSongs: !isSkip,
       musicIds: scoreSong ? [scoreSong] : null,
-      multi: s.mode === "normal" && s.multi
+      skip: isSkip,
+      skipRank: isSkip ? s.skipRank : undefined,
+      multi: !isSkip && s.mode === "normal" && s.multi
         ? {
           players: s.multiPlayers, othersScore: score ? 0 : s.multiOthersAvg * (s.multiPlayers - 1), gekisouRank: s.multiGekisouRank, auto: s.multiOpponents !== "known",
           justRate: s.multiJustRate / 100, pickSong: multiSongOf(s) === "pick",
         }
         : null,
-      perMinute: s.songPick === "minute" && !randomSongOf(s) && !saved && !score ? { overhead: s.songOverhead } : null,
+      perMinute: !isSkip && s.songPick === "minute" && !randomSongOf(s) && !saved && !score ? { overhead: s.songOverhead } : null,
     };
     // 激奏舞台: a multiplayer score search on the league's songs with the day's rule (the worker measures the charts
     // with its missions first; Engine.arenaInput keeps the band's members).
@@ -823,7 +891,7 @@
       // Normal lives also earn CP (by rank only). Value it at what the best challenge deck turns it into, so the
       // ranking weighs rank (CP) and point bonus together.
       let cpPlan = null;
-      if (s.mode === "normal" && s.objective === "points") {
+      if (s.mode === "normal" && s.objective === "points" && !isSkip && hasChallenge) {
         const ch = await runSearch({ ...input, mode: "challenge", boosts: 200, topK: 1, compareSongs: false, perMinute: null }, ev._id);
         const best = ch.results && ch.results[0];
         if (best) {
@@ -887,11 +955,11 @@
           <div class="small">${skillParts(d, true)}${d.sim && shown !== d.estScore ? `，模擬的激奏部分 ${shown > d.estScore ? "+" : ""}${fmt(shown - d.estScore)}` : ""}</div>
           ${justLine(d, out)}
           ${comboRankLine(d)}
-          <div class="muted small">${esc(label)} · 依你的準度的期望值（出場順序隨機）${out.input.mode === "challenge" ? " · 含活動數值加成" : ""}</div></div>`
+          <div class="muted small">${esc(label)} · 依你的準度的期望值（出場順序隨機）${out.input.mode === "challenge" || out.input.mode === "try" ? " · 含活動數值加成" : ""}</div></div>`
       : null;
     return `<div class="result">
       <div class="result-head">
-        ${head || `<div class="rank-badge" title="${d.random ? "多數歌曲的房間評級" : multi ? "預估房間評級" : "預估評級"}">${esc(d.rankName)}</div>
+        ${head || `<div class="rank-badge" title="${d.skip ? "跳過採用的歷史最高評級" : d.random ? "多數歌曲的房間評級" : multi ? "預估房間評級" : "預估評級"}">${esc(d.rankName)}</div>
         <div><div class="big"><span class="points">${fmt(d.points)} pt</span>${
           d.cp ? ` · <span class="cp">${fmt(d.cp)} CP</span>` : ""
         } · <span class="items">${fmt(d.items)} 道具</span></div>
@@ -910,10 +978,17 @@
               : ""
           }
           <div class="muted small">${esc(label)} · ${unit} · 點數加成 +${pct(d.pointBonus)} · 道具加成 +${pct(d.itemBonus)}</div></div>`}
-        <div style="margin-left:auto;text-align:right">${d.random ? randomSide(d, out) : scoreMode ? scoreSide(d, key, out) : chartSide(d, key, out)}</div>
+        <div style="margin-left:auto;text-align:right">${d.skip ? skipSide(d, out) : d.random ? randomSide(d, out) : scoreMode ? scoreSide(d, key, out) : chartSide(d, key, out)}</div>
       </div>
       <div class="slots">${slots}</div>
     </div>`;
+  }
+
+  function skipSide(d, out) {
+    const modeText = out.input.mode === "challenge" ? "挑戰演出跳過" : "自由演出跳過";
+    return `<div><b>${modeText}</b>（不打歌）</div>
+      <div class="small">依歷史最高評級 <b>${esc(d.rankName)}</b> 結算</div>
+      <div class="small muted">編成綜合力 ${fmt(d.displayPower)}（不影響跳過獎勵，僅作同加成排序）</div>`;
   }
 
   // The song side of a deck card: the chart, the power against the rank's need and the simulation line.
@@ -1038,14 +1113,52 @@
       })
       .join("");
     const hasSongs = out.songs && out.songs.length > 0;
-    const note = out.input.objective === "score" ? scoreNote(out, hasSongs) : null;
+    const isTry = out.input.mode === "try";
+    const autoSkip = !!(out.skip && out.skipAuto && out.recordDeck);
+    const recordOut = autoSkip ? { ...out, skip: false, skipAuto: false, gekisou: null, input: { ...out.input, objective: "score", multi: null } } : null;
+    const skipRankLabel = RANK_LABEL[out.skipRank] || out.skipRank;
+    const autoSkipNote = autoSkip
+      ? (() => {
+        const rec = out.recordDeck;
+        const chanceText = rec.rankChance !== undefined && rec.rankChance < 0.995 ? `（機率約 ${Math.round(rec.rankChance * 100)}%）` : "";
+        const parts = [
+          `跳過模式（自動計算可達評級）：依你的準度（Perfect 率 ${s.perfectRate}%、每場斷 combo ${s.comboBreaks} 次）與等級上限，目前卡組${
+            out.unplayedFallback
+              ? `最高只達 <b>${esc(rec.rankName)}</b>，但未遊玩過的曲目直接跳過會給予 <b>C</b> 等級報酬，因此直接跳過即可，以下以 <b>C</b> 計算。`
+              : `最高可達到 <b>${esc(rec.rankName)}</b>${chanceText}（用下方「第一步：開紀錄隊」打 <b>${esc(musicTitle(rec.chart.musicId))}</b> ${DIFF_NAMES[rec.chart.difficulty]}）。`
+          }`,
+        ];
+        if (out.maxAllPerfectRank && out.maxAllPerfectRank > out.skipRank) {
+          const apLabel = RANK_LABEL[out.maxAllPerfectRank] || out.maxAllPerfectRank;
+          parts.push(`※ 若打全 Perfect 並刷到好的發動順序，開紀錄隊最高有機會衝上 <b>${esc(apLabel)}</b>（可參考下方模擬分數；若已達成，將上方「該曲歷史最高評級」改選「${esc(apLabel)}」即可查看對應收益）。`);
+        }
+        if (!out.snapSkills && out.snapError) {
+          parts.push(`<span class="warn">這次沒能模擬快照技能（${esc(out.snapError)}），開紀錄隊評級估計可能偏低或偏高。</span>`);
+        }
+        parts.push(
+          out.input.mode === "challenge"
+            ? "挑戰演出的最高分數等級每期活動重置、不繼承，每期需先打這場開紀錄，之後再切第二步的純最高加成隊跳過。"
+            : "開完紀錄後（若以前已打過該評級則可略過第一步），之後跳過這首歌時切換成第二步的「跳過隊」即可。",
+        );
+        parts.push(`跳過報酬只看該曲歷史最高評級與目前隊伍的活動加成，綜合力不影響跳過獎勵（僅在加成相同時用來排序）。搜尋了 ${fmt(out.stats ? out.stats.sets : 0)} 種成員組合，耗時 ${out.stats ? out.stats.ms : "?"} ms。`);
+        return `<p class="note">${parts.join("<br>")}</p>`;
+      })()
+      : null;
+    const note = autoSkip
+      ? autoSkipNote
+      : out.skip
+        ? `<p class="note">跳過模式（Ver.1.2.0 起）：不需打歌，直接依該曲<b>已達成的歷史最高分數等級（${esc(skipRankLabel)}）</b>結算，並套用目前編隊的活動加成（綜合力不影響跳過獎勵，僅在加成相同時用來比較順位）。<br>注意事項：未遊玩過的樂曲直接跳過僅給予 C 等級報酬；挑戰演出的最高分數等級每期活動重置、不繼承；跳過不會視為通關，也不會刷新最高分紀錄。建議先用高分隊手動打出高評級，再切換為此純加成隊使用跳過。<br>搜尋了 ${fmt(out.stats ? out.stats.sets : 0)} 種成員組合，耗時 ${out.stats ? out.stats.ms : "?"} ms。</p>`
+        : out.input.objective === "score" ? scoreNote(out, hasSongs) : null;
     const gaps = note ? "" : gapNote(out);
+    const recordSection = autoSkip
+      ? `<h3 style="margin:14px 0 8px;font-size:14px">第一步：${out.unplayedFallback ? "免打開紀錄（未遊玩直接跳過即可拿 C；以下為目前最強開紀錄參考隊）" : `開紀錄隊（先用這隊打這首歌解鎖 ${esc(out.recordDeck.rankName)} 評級）`}</h3>${deckCard(out.recordDeck, "開紀錄", "rec", "每場", recordOut)}<h3 style="margin:14px 0 8px;font-size:14px">第二步：跳過隊（純最高加成，依 ${esc(skipRankLabel)} 結算）</h3>`
+      : "";
     el.innerHTML = `<div class="panel">
         <h2>結果</h2>
         ${note || `<p class="note">預估分數＝全 Perfect 的計分資料加上演出技能和快照技能的期望加分（發動順序每場隨機），再依準度（Perfect 率 ${s.perfectRate}%、每場斷 combo ${s.comboBreaks} 次）打折。
         ${out.snapSkills
-          ? "挑戰 Live 搜尋前先模擬快照技能的加分，再用整場模擬比較入圍的隊伍。"
-          : `${out.input.mode === "challenge" ? `<span class="warn">這次沒能模擬快照技能${out.snapError ? `（${esc(out.snapError)}）` : ""}，改用粗估，評級可能差一級。</span>` : ""}
+          ? `${isTry ? "試煉樂曲" : "挑戰 Live "}搜尋前先模擬快照技能的加分，再用整場模擬比較入圍的隊伍。`
+          : `${out.input.mode === "challenge" || isTry ? `<span class="warn">這次沒能模擬快照技能${out.snapError ? `（${esc(out.snapError)}）` : ""}，改用粗估，評級可能差一級。</span>` : ""}
         這裡的快照技能是粗估：快照延長演出技能的秒數 ÷ 5 秒 × 那位成員的演出技能加分，和整場模擬比通常差約 ±15%，但某些譜面會高估到 1.4 倍（怪物 EXPERT，換成總分約 3%）；隨 Perfect 數疊加的分數 UP（如「鬼魅之瞳」）用譜面平均每秒音符數估算，每秒 5 個音符以上的譜面差約 ±20%（換成總分約 3% 以內）。`}
         有斷 combo 時，會依斷的位置估計分數的變動。
         ${out.rewardError ? `<span class="warn">活動收益模擬失敗（${esc(out.rewardError)}），本次使用搜尋估計。</span>` : out.replayedRewards ? "入圍隊伍會先按每個模擬結果的評級結算，再以平均點數、道具和 CP 重新排名。" : "「模擬分數」會另算發動順序和斷 combo 的位置對評級的影響。"}
@@ -1070,8 +1183,9 @@
             ? `<br>選歌依「每分鐘收益」：每支隊伍都改選每分鐘（歌曲長度＋每場額外 ${fmt(out.input.perMinute.overhead)} 秒）賺最多的歌和評級，所以可能故意選短歌、拿低一級的評級。LB 有限、會用完的話，請改回「每場收益最高」。`
             : ""
         }${gaps ? "<br>" + gaps + "<br>" : ""}${hasSongs ? "各首歌的比較在下方「歌曲比較」。" : ""}搜尋了 ${fmt(out.stats ? out.stats.sets : 0)} 種成員組合，耗時 ${out.stats ? out.stats.ms : "?"} ms。</p>`}
-      </div>${cards || '<div class="panel">沒有結果。</div>'}${hasSongs ? `<div class="panel" id="songs"></div><div id="song-deck"></div>` : ""}`;
-    fillSims(el, decks, out);
+      </div>${recordSection}${cards || '<div class="panel">沒有結果。</div>'}${hasSongs ? `<div class="panel" id="songs"></div><div id="song-deck"></div>` : ""}`;
+    if (autoSkip) fillSims(el, new Map([["rec", out.recordDeck]]), recordOut);
+    else if (!out.skip) fillSims(el, decks, out);
     if (hasSongs) renderSongs(out);
   }
 
@@ -1109,15 +1223,17 @@
     scan("snap", Object.keys(state.roster.snaps));
     const notes = [];
     if (items.length) notes.push(`<span class="warn">有卡片的技能沒計入計算，用到這些卡的隊伍預估可能偏低：${items.join("；")}。</span>`);
-    // A new event's new song can be a challenge song before music-data has its charts: the search skips it.
-    const missing = out.input.mode === "challenge"
-      ? m.t.MasterChallengeMusic.filter((r) => r._eventId === out.eventId).map((r) => r._liveMusicId).filter((id) => {
+    // A new event's new song can be a challenge or try song before music-data has its charts: the search skips it.
+    const special = Engine.eventSpecialSongs(m, m.events.get(out.eventId), out.input.mode);
+    const missing = special
+      ? special.map((r) => r.musicId).filter((id) => {
         const mu = m.musics.get(id);
         return !mu || !["_easyID", "_normalID", "_hardID", "_expertID"].some((k) => state.perPower.has(mu[k]));
       })
       : [];
     if (missing.length) {
-      notes.push(`<span class="warn">挑戰曲${missing.map((id) => `「${esc(musicTitle(id))}」`).join("、")}還沒有譜面資料（通常在 masterdata 更新後幾小時內補上），這次沒列入計算。補上後按「更新資料」重新計算。</span>`);
+      const kind = out.input.mode === "try" ? "試煉曲" : "挑戰曲";
+      notes.push(`<span class="warn">${kind}${missing.map((id) => `「${esc(musicTitle(id))}」`).join("、")}還沒有譜面資料（通常在 masterdata 更新後幾小時內補上），這次沒列入計算。補上後按「更新資料」重新計算。</span>`);
     }
     return notes.join("<br>");
   }
@@ -1126,12 +1242,15 @@
   function scoreNote(out, hasSongs) {
     const s = state.settings;
     const challenge = out.input.mode === "challenge";
+    const isTry = out.input.mode === "try";
     const multi = out.input.multi;
     const parts = [
       `只看分數：不計活動點數和道具，找預估分數最高的隊伍${out.input.musicIds ? "" : "和歌曲"}（限「可穩定打的最高等級」和勾選的難度內）。${
         challenge
           ? "挑戰 Live 的綜合力和分數含活動的「數值」加成（已用結算畫面驗證），歌曲屬性用挑戰曲指定的屬性。每首挑戰曲各有分數排行榜，記錄各難度中最高的一次。"
-          : "一般 Live 的分數不含活動加成。"
+          : isTry
+            ? "試煉樂曲的綜合力和分數含活動的「數值」加成，歌曲屬性以活動指定為準。合計各試煉樂曲的最高分可領取「綜合最高分數報酬」。"
+            : "一般 Live 的分數不含活動加成。"
       }`,
       `預估分數＝全 Perfect 的無技能分數＋演出技能＋快照技能的期望加分，再依準度（Perfect 率 ${s.perfectRate}%、每場斷 combo ${s.comboBreaks} 次）打折。出場順序每場隨機，所以技能加分取 120 種順序的平均。`,
       out.snapSkills
@@ -1150,7 +1269,7 @@
     }
     const gaps = gapNote(out);
     if (gaps) parts.push(gaps);
-    if (hasSongs) parts.push(challenge ? "各首挑戰曲的最佳隊伍在下方「歌曲比較」。" : "各首歌的最高分在下方「歌曲比較」。");
+    if (hasSongs) parts.push(challenge ? "各首挑戰曲的最佳隊伍在下方「歌曲比較」。" : isTry ? "各首試煉曲的最佳隊伍在下方「歌曲比較」。" : "各首歌的最高分在下方「歌曲比較」。");
     parts.push(`搜尋了 ${fmt(out.stats ? out.stats.sets : 0)} 種成員組合，耗時 ${out.stats ? out.stats.ms : "?"} ms。`);
     return `<p class="note">${parts.join("<br>")}</p>`;
   }
@@ -1393,7 +1512,7 @@
   function arenaEventLine(e) {
     if (!e) return `<div class="small muted">現在不在活動期間，激奏舞台不會拿到活動 pt。</div>`;
     const rank = e.rankDist.filter(([, p]) => p >= 0.005).map(([rk, p]) => `${RANK_LABEL[rk] || rk}${p < 0.995 ? ` ${Math.round(p * 100)}%` : ""}`).join("、");
-    return `<div class="small">活動（加成道具 ${e.boosts} 個）：每場平均 <span class="points">${fmt(Math.round(e.points))} pt</span> · <span class="cp">${fmt(Math.round(e.cp * 10) / 10)} CP</span> · <span class="items">${fmt(Math.round(e.items))} 道具</span>
+    return `<div class="small">活動（加成道具 ${e.boosts} 個）：每場平均 <span class="points">${fmt(Math.round(e.points))} pt</span>${e.cp > 0 ? ` · <span class="cp">${fmt(Math.round(e.cp * 10) / 10)} CP</span>` : ""} · <span class="items">${fmt(Math.round(e.items))} 道具</span>
       <span class="muted">（點數加成 +${pct(e.pointBonus)} · 道具加成 +${pct(e.itemBonus)}；房間評級 ${esc(rank)}）</span></div>`;
   }
 

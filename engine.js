@@ -23,6 +23,8 @@
   const RESOURCE_SNAP = 3;
   const MUSIC_TYPE_ALL = 99;
   const LEADER_SLOT = 2;
+  const EVENT_CHALLENGE = 1;
+  const EVENT_TRY = 2;
   const RANK_NAMES = { 1: "E", 2: "D", 3: "C", 4: "B", 5: "A", 6: "S", 7: "SS" };
 
   const f32 = Math.fround;
@@ -39,7 +41,7 @@
     "MasterCharacterTotalRank", "MasterLeaderSkillEffect", "MasterSkillTarget", "MasterSkillCondition",
     "MasterSkillConditionSet", "MasterSkillCumulativeCondition", "MasterVipRankBonus", "MasterParameter",
     "MasterLiveMusic", "MasterLiveMusicScore", "MasterLiveScoreRank", "MasterLiveEventPoint", "MasterLiveEventReward",
-    "MasterChallengeLiveEventPoint", "MasterChallengeLiveEventReward", "MasterChallengeMusic", "MasterLiveChallengePoint",
+    "MasterChallengeLiveEventPoint", "MasterChallengeLiveEventReward", "MasterChallengeMusic", "MasterTryMusic", "MasterLiveChallengePoint",
     "MasterLiveMusicBoostBonus", "MasterChallengeMusicBoostBonus", "MasterLiveSkill", "MasterLiveSkillEffect", "MasterText",
     "MasterBandItem", "MasterBandItemSkillEffect", "MasterLiveComboScoreBonus", "MasterGekisouSkill",
     "MasterGekisouSkillEffect", "MasterGekisouSupportSkill", "MasterGekisouSupportSkillEffect", "MasterLiveJudgementTiming",
@@ -315,6 +317,26 @@
     return m.t.MasterEventEffect.filter((e) => e._eventId === eventId);
   }
 
+  function eventHasChallenge(event) {
+    return !!(event && event._challengeLiveEventPointGroup > 0);
+  }
+
+  function eventHasTry(m, event) {
+    return !!(event && (event._eventType === EVENT_TRY || m.t.MasterTryMusic.some((r) => r._eventId === event._id)));
+  }
+
+  /** Special song list ({musicId, musicType}) for challenge or try mode, else null. */
+  function eventSpecialSongs(m, event, mode) {
+    if (!event) return null;
+    if (mode === "challenge") {
+      return m.t.MasterChallengeMusic.filter((r) => r._eventId === event._id).map((r) => ({ musicId: r._liveMusicId, musicType: r._musicType || 0 }));
+    }
+    if (mode === "try") {
+      return m.t.MasterTryMusic.filter((r) => r._eventId === event._id).map((r) => ({ musicId: r._liveMusicId, musicType: r._liveMusicType || 0 }));
+    }
+    return null;
+  }
+
   function effectValue(e, rank) {
     return e["_rank" + Math.min(Math.max(rank, 1), 5) + "EffectValue"] || 0;
   }
@@ -516,9 +538,9 @@
       snapBonus: new Map(),
     };
     // The parameter bonus (type 2) is not in a normal live's formation power nor its solo score (results/IMG_0038,
-    // IMG_0040), but a challenge live applies it to both (results/IMG_0041: 244053 shown = model with it). Normal lives
-    // count it only when asked for.
-    const withParam = mode === "challenge" || !!player.eventParameters;
+    // IMG_0040), but a challenge live or try music applies it to both (results/IMG_0041: 244053 shown = model with it).
+    // Normal lives count it only when asked for.
+    const withParam = mode === "challenge" || mode === "try" || !!player.eventParameters;
     const bonus = (v) => {
       const b = cardEventBonus(effects, v);
       if (!withParam) b.param = 0;
@@ -644,6 +666,19 @@
   }
 
   /**
+   * Continuous rank-reach metric of `score` against song `thresholds`:
+   * below max rank -> `rank + score / nextThreshold` (strictly in [rank, rank + 1));
+   * at max rank -> `rank + 1 + (curThreshold > 0 ? score / curThreshold : 0)`.
+   */
+  function rankProgress(thresholds, score) {
+    const r = scoreRankOf(thresholds, score);
+    const next = thresholds.find(([rk]) => rk > r);
+    if (next && next[1] > 0) return r + score / next[1];
+    const cur = thresholds.find(([rk]) => rk === r);
+    return r + 1 + (cur && cur[1] > 0 ? score / cur[1] : 0);
+  }
+
+  /**
    * Event payoff tables: rank -> points value and item count, for normal or challenge lives, and for normal lives the
    * challenge points (CP) earned per unit of boost rate (no card bonus applies to them).
    */
@@ -658,7 +693,9 @@
     for (const r of itemRows)
       if (r._eventGroup === ig && r._resourceId === event._eventItemId && !items.has(r._scoreRank)) items.set(r._scoreRank, r._resourceCount);
     const cp = new Map();
-    if (mode !== "challenge") for (const r of m.t.MasterLiveChallengePoint) if (!cp.has(r._scoreRank)) cp.set(r._scoreRank, r._value);
+    if (mode === "normal" && eventHasChallenge(event)) {
+      for (const r of m.t.MasterLiveChallengePoint) if (!cp.has(r._scoreRank)) cp.set(r._scoreRank, r._value);
+    }
     return { points, items, cp };
   }
 
@@ -1717,9 +1754,9 @@
       if (bt) r += gekisouSkillRate(m, battle, bt, v, scoreId, input.gekisouLevels);
       return r;
     };
-    const musicIds = mode === "challenge"
-      ? m.t.MasterChallengeMusic.filter((r) => r._eventId === event._id && (!input.musicIds || input.musicIds.includes(r._liveMusicId)))
-        .map((r) => r._liveMusicId)
+    const special = eventSpecialSongs(m, event, mode);
+    const musicIds = special
+      ? special.map((r) => r.musicId).filter((id) => !input.musicIds || input.musicIds.includes(id))
       : input.musicIds || null;
     const chartList = charts(m, bt ? bt.perPower : input.perPowerByScore, {
       maxLevel: input.maxLevel,
@@ -1750,7 +1787,7 @@
       return c.perPower + r.slice(0, 5).reduce((a, b) => a + b, 0);
     };
     const scoreIds = [];
-    if (input.arena || (input.mode === "challenge" && input.objective !== "score")) {
+    if (input.arena || ((input.mode === "challenge" || input.mode === "try") && input.objective !== "score")) {
       for (const c of chartList) scoreIds.push(c.scoreId);
     } else {
       const bySong = new Map();
@@ -1921,7 +1958,7 @@
     const pay = scoreMode ? { points: new Map(), items: new Map(), cp: new Map() } : payoff(m, event, mode);
     const rate = scoreMode ? 1 : boostRate(m, mode, input.boosts || 0);
     const W = input.objective === "items" ? { point: 1, item: 1e6 } : { point: 1e6, item: 1 };
-    const cpValue = mode === "challenge" ? 0 : input.cpValue || 0;
+    const cpValue = mode === "normal" && eventHasChallenge(event) ? input.cpValue || 0 : 0;
     const cpOf = (rank) => (pay.cp.get(rank) || 0) * rate;
     const { multi, battle, bt, sw, skillRateOf: liveRateOf, chartList: playable } = liveSetup(input);
     // Own score each rank needs on a chart: solo thresholds, or in a room what the others' scores leave (E counts as D).
@@ -1960,13 +1997,12 @@
 
     // Charts grouped by the song features that change deck power; with pair rates in the score objective, which
     // depend on the chart, one chart per group.
+    const specialByMusic = new Map((eventSpecialSongs(m, event, mode) || []).map((r) => [r.musicId, r.musicType]));
     const groups = new Map();
     for (const c of chartList) {
       const mv = musicView(m, c.musicId, input.arena && input.arena.musicType);
-      if (mode === "challenge") {
-        const row = m.t.MasterChallengeMusic.find((r) => r._eventId === event._id && r._liveMusicId === c.musicId);
-        if (row && row._musicType) mv.musicType = row._musicType;
-      }
+      const overrideType = specialByMusic.get(c.musicId);
+      if (overrideType) mv.musicType = overrideType;
       const musicKey = mv.musicType + "|" + mv.tags.join(",");
       const key = musicKey + (scoreMode && pairX ? "|" + c.scoreId : "");
       if (!groups.has(key)) groups.set(key, { music: mv, musicKey, charts: [] });
@@ -4922,11 +4958,260 @@
    * first; its points per CP then values the CP of each normal deck.
    */
   function planEvent(input) {
+    if (!eventHasChallenge(input.event)) {
+      const normal = search({ ...input, mode: "normal", objective: "points", cpValue: 0 });
+      return { challenge: null, normal, cpValue: 0 };
+    }
     const challenge = search({ ...input, mode: "challenge", boosts: 200, objective: "points" });
     const best = challenge.results[0];
     const cpValue = best ? best.points / 200 : 0;
     const normal = search({ ...input, mode: "normal", objective: "points", cpValue });
     return { challenge, normal, cpValue };
+  }
+
+  /**
+   * Exact search for Live Skip (Ver.1.2.0+): rewards come from the song's highest historical score rank and the active
+   * deck's event bonuses alone (deck power never affects skip rewards, only breaks ties).
+   */
+  function searchSkip(input) {
+    const t0 = Date.now();
+    const m = input.master;
+    const event = input.event;
+    if (!event) return { error: "no-event", results: [] };
+    const mode = input.mode === "challenge" ? "challenge" : "normal";
+    const skipRank = Math.min(7, Math.max(2, Math.round(Number(input.skipRank) || 7)));
+    const player = input.player || {};
+    const topK = Math.max(1, input.topK || 5);
+    const exclude = new Set((input.excludeMemberIds || []).map(Number));
+    const members = input.members.filter((o) => !exclude.has(Number(o.id))).map((o) => memberView(m, o, player)).filter(Boolean);
+    const snapsAll = input.snaps.map((o) => snapView(m, o)).filter(Boolean);
+    const ctx = makeContext(m, player, event._id, members, snapsAll, mode);
+
+    const pay = payoff(m, event, mode);
+    const rate = boostRate(m, mode, input.boosts || 0);
+    const cpValue = mode === "normal" && eventHasChallenge(event) ? input.cpValue || 0 : 0;
+    const W = input.objective === "items" ? { point: 1, item: 1e6 } : { point: 1e6, item: 1 };
+    const ptVal = pay.points.get(skipRank) || 0;
+    const itCnt = pay.items.get(skipRank) || 0;
+    const cp = (pay.cp.get(skipRank) || 0) * rate;
+    const cpPoints = cp * cpValue;
+
+    // Leader skill percentage upper bounds per stat for tie-breaking power.
+    const maxLP = [0, 0, 0];
+    for (const L of members) {
+      const acc = [0, 0, 0];
+      for (const e of m.leaderEffects.get(L.leaderSkillId + ":" + L.leaderSkillLevel) || []) {
+        let n = 1;
+        const cum = (e._skillEffectType & ~3) === 1500 && m.cumulative.get(e._skillCumulativeConditionID);
+        if (cum) n = Math.max(1, cum._maxCumulativeCount < 1 ? 5 : Math.min(5, cum._maxCumulativeCount));
+        accumulate(e._skillEffectType, Math.max(0, e._effectValue) * n, acc);
+      }
+      for (let i = 0; i < 3; i++) if (acc[i] > maxLP[i]) maxLP[i] = acc[i];
+    }
+
+    // Pre-filter snaps by exact global 5-dominance and sort highest bonus first.
+    const snapMeta = snapsAll.map((s) => {
+      const eb = ctx.snapBonus.get(s);
+      let minG = Infinity;
+      let maxG = 0;
+      for (const v of members) {
+        const g = slotG(m, v, s, ctx);
+        if (g < minG) minG = g;
+        if (g > maxG) maxG = g;
+      }
+      if (!members.length) minG = 0;
+      return { s, pt: eb.point, it: eb.item, w: eb.point * W.point + eb.item * W.item, minG, maxG };
+    });
+    snapMeta.sort((a, b) => b.w - a.w || b.maxG - a.maxG || a.s.id - b.s.id);
+    const eligSnapMeta = snapMeta.filter((a, j) => {
+      let dom = 0;
+      for (let k = 0; k < snapMeta.length && dom < 5; k++) {
+        if (k === j) continue;
+        const b = snapMeta[k];
+        if (b.pt >= a.pt && b.it >= a.it && b.minG >= a.maxG && (k < j || !(a.pt >= b.pt && a.it >= b.it && a.minG >= b.maxG))) dom++;
+      }
+      return dom < 5;
+    });
+    const snaps = eligSnapMeta.map((x) => x.s);
+    const snapPoint = eligSnapMeta.map((x) => x.pt);
+    const snapItem = eligSnapMeta.map((x) => x.it);
+    const topSum = (arr) => [...arr].sort((a, b) => b - a).slice(0, 5).reduce((a, b) => a + Math.max(0, b), 0);
+    const maxSnapPt = topSum(snapPoint);
+    const maxSnapIt = topSum(snapItem);
+    const maxSnapW = topSum(eligSnapMeta.map((x) => x.w));
+
+    // Member per-card upper bounds & exact same-character dominance pruning.
+    const memMeta = new Map();
+    const Gm = new Map();
+    for (const v of members) {
+      const eb = ctx.memberBonus.get(v);
+      const b = memberBase(m, v, ctx);
+      const fNo = slotF(m, v, [0, 0, 0], null, ctx);
+      const maxF = fNo + pctOf(b[0], maxLP[0]) + pctOf(b[1], maxLP[1]) + pctOf(b[2], maxLP[2]);
+      const gRow = snaps.map((s) => slotG(m, v, s, ctx));
+      Gm.set(v, gRow);
+      const bestG = gRow.length ? Math.max(0, ...gRow) : 0;
+      memMeta.set(v, {
+        v, pt: eb.point, it: eb.item, w: eb.point * W.point + eb.item * W.item,
+        fNo, powUB: maxF + bestG, b,
+      });
+    }
+    const byChar = new Map();
+    for (const v of members) {
+      if (!byChar.has(v.characterId)) byChar.set(v.characterId, []);
+      byChar.get(v.characterId).push(v);
+    }
+    if (byChar.size < 5) return { error: "not-enough-characters", results: [] };
+
+    const sameList = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+    const leaderAsGood = (b, a) => b.leaderSkillId === a.leaderSkillId && b.leaderSkillLevel >= a.leaderSkillLevel;
+    const dominates = (b, a) => {
+      const ma = memMeta.get(a);
+      const mb = memMeta.get(b);
+      if (mb.pt < ma.pt || mb.it < ma.it || b.cardType !== a.cardType || !sameList(b.tags, a.tags) || !leaderAsGood(b, a)) return false;
+      if (mb.b.some((x, i) => x < ma.b[i]) || b.bandItemPct.some((x, i) => x < a.bandItemPct[i])) return false;
+      const gt = mb.pt > ma.pt || mb.it > ma.it || mb.b.some((x, i) => x > ma.b[i]) ||
+        b.bandItemPct.some((x, i) => x > a.bandItemPct[i]) || b.leaderSkillLevel > a.leaderSkillLevel;
+      return gt || b.id < a.id;
+    };
+
+    const groups = [];
+    for (const list of byChar.values()) {
+      const kept = list.filter((a) => !list.some((b) => b !== a && dominates(b, a))).map((v) => memMeta.get(v));
+      kept.sort((a, b) => b.w - a.w || b.powUB - a.powUB || a.v.id - b.v.id);
+      groups.push({
+        cards: kept,
+        maxPt: Math.max(...kept.map((x) => x.pt)),
+        maxIt: Math.max(...kept.map((x) => x.it)),
+        maxW: Math.max(...kept.map((x) => x.w)),
+        maxPow: Math.max(...kept.map((x) => x.powUB)),
+      });
+    }
+    groups.sort((a, b) => b.maxW - a.maxW || b.maxPow - a.maxPow);
+
+    const G = groups.length;
+    const suffixTop = (field) => {
+      const tbl = Array.from({ length: G + 1 }, () => new Float64Array(6));
+      for (let i = G - 1; i >= 0; i--) {
+        const vals = groups.slice(i).map((g) => g[field]).sort((a, b) => b - a);
+        for (let k = 1; k <= 5; k++) tbl[i][k] = vals.slice(0, k).reduce((a, b) => a + b, 0);
+      }
+      return tbl;
+    };
+    const sufPt = suffixTop("maxPt");
+    const sufIt = suffixTop("maxIt");
+    const sufW = suffixTop("maxW");
+    const sufPow = suffixTop("maxPow");
+
+    const snapSlotCache = new WeakMap();
+    const chosen = new Array(5);
+    const best = [];
+    let evaluated = 0;
+
+    const cmpDeck = (a, b) => b.score - a.score || b.bonusW - a.bonusW || b.power - a.power;
+    const evalLeaf = () => {
+      evaluated++;
+      const vs = chosen.map((c) => c.v);
+      let bestF = -1;
+      let bestL = 0;
+      for (let L = 0; L < 5; L++) {
+        const order = vs.slice();
+        [order[L], order[LEADER_SLOT]] = [order[LEADER_SLOT], order[L]];
+        const lead = leaderBonuses(m, order, LEADER_SLOT, null);
+        let f = 0;
+        for (let i = 0; i < 5; i++) f += slotF(m, order[i], lead[i], null, ctx);
+        if (f > bestF) {
+          bestF = f;
+          bestL = L;
+        }
+      }
+      const order = vs.slice();
+      [order[bestL], order[LEADER_SLOT]] = [order[LEADER_SLOT], order[bestL]];
+      const states = snapStates(order.map((v) => Gm.get(v)), snapPoint, snapItem, snaps.length, null, snapSlotCache, null);
+      let memPt = 0;
+      let memIt = 0;
+      for (let i = 0; i < 5; i++) {
+        memPt += chosen[i].pt;
+        memIt += chosen[i].it;
+      }
+      let win = null;
+      for (const st of states) {
+        const pb = memPt + st.pt;
+        const ib = memIt + st.it;
+        const points = eventPoints(pb, rate, ptVal);
+        const items = eventItems(itCnt, ib, rate);
+        const sc = (points + cpPoints) * W.point + items * W.item;
+        const bonusW = pb * W.point + ib * W.item;
+        const power = bestF + st.power;
+        if (!win || sc > win.score || (sc === win.score && (bonusW > win.bonusW || (bonusW === win.bonusW && power > win.power)))) {
+          win = { st, pb, ib, points, items, score: sc, bonusW, power };
+        }
+      }
+      const snapObjs = pickToSnaps(win.st.pick).map((j) => (j === null ? null : snaps[j]));
+      const deck = {
+        members: order,
+        snaps: snapObjs,
+        power: win.power,
+        displayPower: Math.floor(win.power),
+        pointBonus: win.pb,
+        itemBonus: win.ib,
+        rank: skipRank,
+        rankName: RANK_NAMES[skipRank] || String(skipRank),
+        points: win.points,
+        items: win.items,
+        cp: Math.round(cp),
+        cpPoints,
+        score: win.score,
+        bonusW: win.bonusW,
+        chart: null,
+        skip: true,
+        estScore: 0,
+        baseScore: 0,
+        accuracy: 1,
+      };
+      best.push(deck);
+      best.sort(cmpDeck);
+      if (best.length > topK) best.length = topK;
+    };
+
+    const dfs = (ci, k, curPt, curIt, curW, curPow) => {
+      if (k === 5) {
+        evalLeaf();
+        return;
+      }
+      const rem = 5 - k;
+      if (ci + rem > G) return;
+      if (best.length === topK) {
+        const worst = best[topK - 1];
+        const ubPt = curPt + sufPt[ci][rem] + maxSnapPt;
+        const ubIt = curIt + sufIt[ci][rem] + maxSnapIt;
+        const ubSc = (eventPoints(ubPt, rate, ptVal) + cpPoints) * W.point + eventItems(itCnt, ubIt, rate) * W.item;
+        if (ubSc < worst.score) return;
+        if (ubSc === worst.score) {
+          const ubBw = curW + sufW[ci][rem] + maxSnapW;
+          if (ubBw < worst.bonusW) return;
+          if (ubBw === worst.bonusW && curPow + sufPow[ci][rem] <= worst.power) return;
+        }
+      }
+      const grp = groups[ci];
+      for (const c of grp.cards) {
+        chosen[k] = c;
+        dfs(ci + 1, k + 1, curPt + c.pt, curIt + c.it, curW + c.w, curPow + c.powUB);
+      }
+      if (ci + 1 + rem <= G) dfs(ci + 1, k, curPt, curIt, curW, curPow);
+    };
+    dfs(0, 0, 0, 0, 0, 0);
+
+    return {
+      results: best,
+      songs: [],
+      rate,
+      payoff: pay,
+      ctx,
+      skip: true,
+      skipRank,
+      stats: { sets: evaluated, ms: Date.now() - t0 },
+    };
   }
 
   /** Per-card event bonuses for display. */
@@ -5836,7 +6121,7 @@
     const pay = payoff(m, input.event, mode);
     const rate = boostRate(m, mode, input.boosts || 0);
     const W = input.objective === "items" ? { point: 1, item: 1e6 } : { point: 1e6, item: 1 };
-    const cpValue = mode === "challenge" ? 0 : input.cpValue || 0;
+    const cpValue = mode === "normal" && eventHasChallenge(input.event) ? input.cpValue || 0 : 0;
     const plays = playShares(m, chart.scoreId, input.accuracy || null).sort((a, b) => a[0] - b[0]);
     const tail = new Float64Array(plays.length + 1);
     for (let i = plays.length - 1; i >= 0; i--) tail[i] = tail[i + 1] + plays[i][1];
@@ -6068,8 +6353,8 @@
 
   const api = {
     TABLES, RANK_NAMES, buildMaster, memberView, snapView, plainDeck,memberLimits, snapLimit, makeContext, deckPower,
-    leaderBonuses, cardEventBonus, eventEffects, describeEventBonus, payoff, boostRate, eventPoints, eventItems,
-    charts, rankThresholds, battleThresholds, battleRequiredScore, scoreRankOf, search, planEvent, currentEvent, perPowerFromMusicData, chartLengthsFromMusicData, musicView,
+    leaderBonuses, cardEventBonus, eventEffects, eventHasChallenge, eventHasTry, eventSpecialSongs, describeEventBonus, payoff, boostRate, eventPoints, eventItems,
+    charts, rankThresholds, battleThresholds, battleRequiredScore, scoreRankOf, rankProgress, search, searchSkip, planEvent, currentEvent, perPowerFromMusicData, chartLengthsFromMusicData, musicView,
     parseTime, comboBreakFactors, playShares, accuracyFactor, shareQuantiles, skillWeightsFromMusicData, skillFactor, skillKindOf, liveSkillTerms, liveSkillRate,
     battleFromMusicData, gekisouLevelsOf, battleRates, levelIncrement, memberGekisouInc, gekisouSkillRate, gekisouSupportMatch, gekisouSupportLevelRatio, gekisouSupportTerms, comboScope,
     gekisouSupportRate, gekisouSupportJustStack, justStackShare, widenedJustRate, justWindowRows, justWindowsOf, justProfile,
