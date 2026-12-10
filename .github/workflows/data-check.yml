@@ -138,6 +138,10 @@ jobs:
         if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
         working-directory: deckcalc
         run: node test/try-skip.test.js
+      - name: trial-ui.test.js（試煉輔助頁更新與達標判定）
+        if: ${{ !cancelled() }}
+        working-directory: deckcalc
+        run: node test/trial-ui.test.js
 
       # Remembered whether the tests passed or not, so a failure mails once per combination, not hourly.
       - name: 記下測過的資料
