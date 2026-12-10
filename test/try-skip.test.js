@@ -552,7 +552,33 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
   console.log("trialHelper (6 goals, fc split, paired slots, estimated charts, trialMissions, auto-fill): ok");
 }
 
-// 13. Trial estimates vs the replay: the deck the helper builds for the preset roster, on its chart, per range.
+// 13. LIFE and GOOD-only snap recommendations with a restricted roster.
+{
+  const members = [1, 2, 3, 4, 5].map((id) => ({ id, level: 40 }));
+  const heals = [52, 57, 60, 72, 78, 82, 27, 29, 35, 36].map((id) => ({ id, rank: 5 }));
+  const life = E.trialHelper({
+    master: m, goal: "life", count: 1000, ownedOnly: true, members, snaps: [...heals, { id: 75, rank: 3 }],
+  });
+  assert.ok(life.allSnaps.findIndex((s) => s.id === 75) >= 10, "the LIFE regression must exercise the candidate cutoff");
+  assert.ok(life.slots.some((sl) => sl.snap?.id === 75 && sl.bandMatched), "use #75 even when ten heals rank higher");
+  assert.strictEqual(life.snapSummary.tolerable, 16, "six converted MISSes plus ten absorbed by healing");
+
+  const snaps = [54, 63, 66, 86, 31].map((id) => ({ id, rank: 5 }));
+  const judge = { master: m, goal: "judge", notesJudgement: 3, ownedOnly: true, snaps };
+  const noMatch = E.trialHelper({ ...judge, members });
+  assert.strictEqual(noMatch.allSnaps.length, 5, "keep incompatible snaps visible in the full card list");
+  assert.strictEqual(noMatch.coreSnapCount, 0, "omit snaps with no owned band match from the deck");
+  assert.ok(noMatch.slots.every((sl) => sl.member && !sl.snap), "leave the five snap slots free");
+
+  const band2 = [...m.memberCards.values()].find((c) => m.characters.get(c._characterID)?._bandID === 2);
+  const oneMatch = E.trialHelper({ ...judge, members: [...members.slice(0, 4), { id: band2._id, level: 40 }] });
+  assert.strictEqual(oneMatch.coreSnapCount, 1, "two compatible snaps competing for one member can fill only one slot");
+  assert.strictEqual(oneMatch.topSnaps[0].id, 54, "use the stronger conversion");
+  assert.strictEqual(oneMatch.snapSummary.windows.length, 1);
+  console.log("trial snap recommendations with a restricted roster: ok");
+}
+
+// 14. Trial estimates vs the replay: the deck the helper builds for the preset roster, on its chart, per range.
 (async () => {
   const loadReplay = require("./replay.js");
   const S = require("../simulate.js");

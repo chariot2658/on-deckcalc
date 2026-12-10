@@ -383,7 +383,7 @@
   function renderAll() {
     renderProfileSelect();
     renderCalc();
-    renderTrial();
+    if ($("#tab-trial").classList.contains("active")) renderTrial();
     renderMembers();
     renderSnaps();
     renderImport();
@@ -717,7 +717,6 @@
     $("#multiJustRate").onchange = (e) => {
       s.multiJustRate = clamp(Number(e.target.value), 0, 100);
       saveSettings();
-      renderTrial();
     };
     $("#arenaPlayers").onchange = (e) => {
       s.arenaPlayers = clamp(Math.round(Number(e.target.value)), 2, 5);
@@ -751,7 +750,6 @@
     $("#perfectRate").onchange = (e) => {
       s.perfectRate = clamp(Number(e.target.value), 50, 100);
       saveSettings();
-      renderTrial();
     };
     $("#comboBreaks").onchange = (e) => {
       s.comboBreaks = clamp(Number(e.target.value), 0, 20);
@@ -1830,7 +1828,6 @@
         saveRoster();
         renderMembers();
         renderCalc();
-        renderTrial();
       };
       const own = state.roster.members[id];
       if (!own) return;
@@ -1905,7 +1902,6 @@
         saveRoster();
         renderSnaps();
         renderCalc();
-        renderTrial();
       };
       const own = state.roster.snaps[id];
       if (!own) return;
@@ -2084,17 +2080,18 @@
     const judgeTarget = res.goal === "judge" && activeMission ? activeMission.count : 0;
     const chartRows = shownCharts.map((r, idx) => {
       const isDeck = deck && r.scoreId === deck.scoreId;
+      const judgeCount = judgeEst && r.estimate != null ? Math.round(r.estimate) : null;
       const ok = target && r.primary != null
         ? (r.primary >= target ? ` <span class="good">✓</span>` : ` <span class="muted">✗</span>`)
-        : judgeTarget && r.estimate != null
-          ? (r.estimate <= judgeTarget ? ` <span class="good">✓</span>` : ` <span class="muted">✗</span>`)
+        : judgeTarget && judgeCount != null
+          ? (judgeCount <= judgeTarget ? ` <span class="good">✓</span>` : ` <span class="muted">✗</span>`)
           : "";
       return `<tr${isDeck ? ` style="background:var(--accent-soft)"` : ""}>
       <td class="num">${idx + 1}</td>
       <td><b>${esc(musicTitle(r.musicId))}</b> <span class="muted small">${esc(r.bandIds.map(bandName).filter(Boolean).join("・"))}</span></td>
       <td>${DIFF_NAMES[r.difficulty]} Lv${r.level}</td>
       <td class="num"><b>${r.primary != null ? fmt(r.primary) : gekisouGoal ? `${r.sections} 區` : "—"}</b>${gekisouGoal ? ok : ""}</td>
-      ${judgeEst ? `<td class="num">${r.estimate != null ? `約 ${fmt(Math.round(r.estimate))}` : "—"}${ok}</td>` : ""}
+      ${judgeEst ? `<td class="num">${judgeCount != null ? `約 ${fmt(judgeCount)}` : "—"}${ok}</td>` : ""}
       <td class="num muted">${gekisouGoal ? (r.rangeMax != null ? fmt(r.rangeMax) : "—") : (r.totalNotes != null ? fmt(r.totalNotes) : "—")}</td>
       <td class="num muted">${r.lengthSec != null ? mmss(r.lengthSec) : "—"}</td>
       ${gekisouGoal ? `<td>${isDeck ? `<span class="small good">目前配隊</span>` : r.primary != null ? `<button type="button" class="ghost small" data-trial-chart="${r.scoreId}">用這首配隊</button>` : ""}</td>` : ""}
@@ -2121,10 +2118,10 @@
     if (gekisouGoal) {
       deckHead = `推薦配隊（成員核心 ${res.coreMemberCount}/5、快照核心 ${res.coreSnapCount}/5）`;
       if (deck && deck.estimate) {
-        const v = deck.estimate.max;
+        const v = Math.round(deck.estimate.max);
         const best = reached(v);
         const per = deck.estimate.ranges.map((x, i) => (x == null ? null : `第 ${i + 1} 區 ${fmt(Math.round(x))}`)).filter(Boolean).join("、");
-        deckNote = `<p class="note">以 <b>${esc(musicTitle(deck.musicId))} ${DIFF_NAMES[deck.difficulty]} Lv${deck.level}</b> 配隊：預估單區最高 <b>${fmt(Math.round(v))}</b> ${what}（${per}）${
+        deckNote = `<p class="note">以 <b>${esc(musicTitle(deck.musicId))} ${DIFF_NAMES[deck.difficulty]} Lv${deck.level}</b> 配隊：預估單區最高 <b>${fmt(v)}</b> ${what}（${per}）${
           target ? (v >= target ? `，<span class="good">達到 ${fmt(target)}</span>` : `，<span class="warn">未達 ${fmt(target)}</span>`) : best ? `，約可過 ${esc(trialMissionLabel(best))}` : ""
         }。</p>`;
       } else if (!state.battle) {
@@ -2975,6 +2972,7 @@
   function showTab(name) {
     document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("active", x.dataset.tab === name));
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + name));
+    if (name === "trial") renderTrial();
   }
   document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => {
     $("#jump-back").hidden = true;

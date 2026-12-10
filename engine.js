@@ -7224,12 +7224,21 @@
   }
 
   /**
-   * The deck of a LIFE, judgement or FULL COMBO goal: up to 5 snaps of `cands` (the 10 best), each beside a member of
-   * `fillers` whose band its stronger rows ask for when one is free (distinct characters), the deck trialSnapValue rates
-   * highest; the other slots take the best free members and no snap.
+   * Up to 5 snaps for a LIFE, judgement or FULL COMBO goal, paired with distinct characters.
+   * Keep LIFE guards and judgement conversions in the search even when heals rank higher individually.
    */
   function trialSnapDeck(m, goal, cands, fillers, opts) {
-    const top = cands.slice(0, 10);
+    const goodOnly = goal === "judge" && opts.notesJudgement === 3;
+    // For GOOD missions, the candidate rows already exclude GREAT-only conversions.
+    const eligible = goodOnly
+      ? cands.filter((sn) => fillers.some((f) => sn.rows.some((r) => snapRowHolds(m, f.view, r))))
+      : cands;
+    const top = eligible.slice(0, 10);
+    if (goal === "life") {
+      for (const sn of eligible.slice(10)) {
+        if (sn.rows.some((r) => r._skillEffectType !== 3001)) top.push(sn);
+      }
+    }
     const k = Math.min(5, top.length);
     const matchers = top.map((sn) => {
       const rows = (sn.rows || []).filter((r) => rowConditions(m, r).some((c) => c._conditionType === 5000 && c._isPositive));
@@ -7250,6 +7259,15 @@
         if (f) {
           used.add(f.characterId);
           sl.member = f;
+        }
+      }
+      // Several snaps may compete for the same band member. Leave the ineffective slots free.
+      if (goodOnly) {
+        for (const sl of slots) {
+          if (!sl.member || !sl.snap.rows.some((r) => snapRowHolds(m, sl.member.view, r))) {
+            sl.snap = null;
+            sl.bandMatched = false;
+          }
         }
       }
       const val = trialSnapValue(m, goal, slots, opts);
