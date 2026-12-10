@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const assert = require("assert");
+const vm = require("node:vm");
 const loadMusicData = require("./music-data.js");
 const E = require("../engine.js");
 
@@ -298,39 +299,89 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
       difficulties: ["easy", "normal", "hard", "expert"], now: new Date("2026-12-09T15:00:00"),
       compareSongs: true, topK: 1,
     });
-    const recordDeck = recOut.songs.slice().sort((a, b) => E.rankProgress(b.chart.thresholds, b.estScore) - E.rankProgress(a.chart.thresholds, a.estScore))[0];
-    assert.strictEqual(recordDeck.rank, expectedRank, `${mode} auto recordDeck rank`);
-    const effectiveRank = Math.max(3, recordDeck.rank);
-    const skipOut = E.searchSkip({
+    const skipOut = E.searchAutoSkip({
       master: m, event: ev, mode, objective: "points", boosts: mode === "challenge" ? 200 : 3,
-      skipRank: effectiveRank, members: roster.members, snaps: roster.snaps, player: roster.player, topK: 5,
-    });
+      members: roster.members, snaps: roster.snaps, player: roster.player, topK: 5,
+    }, recOut.songs);
     assert.ok(skipOut.results.length > 0);
+    assert.strictEqual(skipOut.recordDeck.rank, expectedRank, `${mode} auto recordDeck rank`);
     assert.strictEqual(skipOut.skipRank, expectedRank);
     assert.strictEqual(skipOut.results[0].rank, expectedRank);
   }
   console.log("auto-skip pipeline (Event 8 normal & Event 1 challenge): ok");
 }
 
-// 11. Unplayed fallback: a weak 5-card Lv1 roster reaching only D (rank 2) yields effectiveRank = 3 (C)
+// 11. A D record pays D rewards. C rewards apply separately to an unplayed song.
 {
   const weakMembers = [1, 2, 3, 4, 5].map((id) => ({ id, level: 1, awake: 1, rank: 1, skillLevel: 1 }));
+  const input = { master: m, event: ev8, mode: "normal", members: weakMembers, snaps: [], player: {}, boosts: 3, topK: 1 };
   const recOut = E.search({
-    master: m, event: ev8, mode: "normal", objective: "score",
-    members: weakMembers, snaps: [], player: {},
+    ...input, objective: "score",
     perPowerByScore: perPower, skillWeights, maxLevel: 27,
     difficulties: ["easy", "normal", "hard", "expert"], now: new Date("2026-12-09T15:00:00"),
     compareSongs: true, topK: 1,
   });
-  const recordDeck = recOut.songs.slice().sort((a, b) => E.rankProgress(b.chart.thresholds, b.estScore) - E.rankProgress(a.chart.thresholds, a.estScore))[0];
-  assert.strictEqual(recordDeck.rank, 2, "weak Lv1 roster achieves D (rank 2)");
-  const effectiveRank = Math.max(3, recordDeck.rank);
-  assert.strictEqual(effectiveRank, 3, "unplayed fallback raises D -> C (rank 3)");
-  const skipOut = E.searchSkip({
-    master: m, event: ev8, mode: "normal", objective: "points", boosts: 3,
-    skipRank: effectiveRank, members: weakMembers, snaps: [], player: {}, topK: 1,
-  });
-  assert.strictEqual(skipOut.skipRank, 3);
-  assert.strictEqual(skipOut.results[0].rank, 3);
-  console.log("unplayed fallback D -> C: ok");
+  const skipOut = E.searchAutoSkip(input, recOut.songs);
+  assert.strictEqual(skipOut.recordDeck.rank, 2);
+  assert.strictEqual(skipOut.skipRank, 2);
+  assert.strictEqual(skipOut.results[0].rank, 2);
+  const c = E.searchSkip({ ...input, skipRank: 3 }).results[0];
+  assert.deepStrictEqual(skipOut.unplayedSkip, { points: c.points, items: c.items, cp: c.cp });
+  assert.ok(skipOut.unplayedSkip.points > skipOut.results[0].points);
+  console.log("D record and conditional unplayed C: ok");
 }
+
+// 12. Exercise the worker with six songs. The song with the lowest estimated rank progress can
+// reach A in one replay order, even though its median remains D.
+async function workerAutoSkip() {
+  const subset = new Map(E.charts(m, perPower, { difficulties: ["expert"] }).slice(0, 6).map((c) => [c.scoreId, c.perPower]));
+  const input = {
+    mode: "normal", skip: true, skipRank: 0, objective: "points", boosts: 3, topK: 1, difficulties: ["expert"],
+    members: [1, 2, 3, 4, 5].map((id) => ({ id, level: 1, awake: 1, rank: 1, skillLevel: 1 })), snaps: [], player: {},
+  };
+  const now = new Date("2026-12-09T15:00:00");
+  const pre = E.search({
+    ...input, master: m, event: ev8, now, perPowerByScore: subset, objective: "score", compareSongs: true,
+  });
+  const ranked = pre.songs.sort((a, b) => E.rankProgress(b.chart.thresholds, b.estScore) - E.rankProgress(a.chart.thresholds, a.estScore));
+  assert.strictEqual(ranked.length, 6);
+  const target = ranked.at(-1).chart;
+  const threshold = target.thresholds.find(([rank]) => rank === 5)[1];
+  const seen = new Set();
+  let result;
+  const ctx = vm.createContext({
+    Engine: E,
+    Simulate: {
+      loadReplay: async () => ({}),
+      performers: () => [],
+      rewardScores: (_, id) => {
+        seen.add(id);
+        const scores = id === target.scoreId ? [0, 0, 0, threshold] : [0];
+        return { scores, mean: scores.reduce((a, b) => a + b, 0) / scores.length };
+      },
+    },
+    console, importScripts() {},
+    self: { postMessage: (msg) => { if (msg.type === "result" || msg.type === "error") result = msg; } },
+    init: { type: "init", raw, lang: "_traditionalChinese", perPower: [...subset], replay: {} },
+    msg: { id: 1, type: "search", eventId: 8, now, input },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../worker.js"), "utf8"), ctx);
+  vm.runInContext("self.onmessage({ data: init })", ctx);
+  await vm.runInContext("search(msg)", ctx);
+  assert.strictEqual(result.type, "result", JSON.stringify(result));
+  assert.strictEqual(result.error, null);
+  assert.strictEqual(seen.size, 6);
+  assert.strictEqual(result.recordSongCount, 6);
+  assert.strictEqual(result.recordDeck.chart.scoreId, target.scoreId);
+  assert.strictEqual(result.recordDeck.rankChance, 0.25);
+  assert.strictEqual(result.recordDeck.medianRank, 2);
+  assert.strictEqual(result.skipRank, 5);
+  assert.ok(result.medianSkip.points < result.unplayedSkip.points);
+  assert.ok(result.unplayedSkip.points < result.results[0].points);
+  console.log("worker checks all songs and keeps a rare record separate from median rewards: ok");
+}
+
+workerAutoSkip().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

@@ -5214,6 +5214,53 @@
     };
   }
 
+  /**
+   * Choose a record team by its highest modeled rank, then by the chance of reaching it in one play.
+   * Keep the median as a separate payoff, and show the unplayed C reward only as a conditional result.
+   */
+  function searchAutoSkip(input, candidates, simulations = []) {
+    let recordDeck = null;
+    let bestProgress = -Infinity;
+    for (const [i, candidate] of candidates.entries()) {
+      const { chart, accuracy, power } = candidate;
+      const replay = simulations[i];
+      const sim = replay?.scores?.length && Number.isFinite(replay.mean) && replay.scores.every(Number.isFinite) ? replay : null;
+      const estimated = candidate.estScore / (accuracy || 1);
+      const { rankDist } = rewardModel(input, chart)(sim ? sim.scores : [estimated], 0, 0);
+      const [rank, rankChance] = rankDist.find(([, p]) => p > 1e-9) || rankDist[0];
+      const meanScore = sim ? sim.mean * accuracy : candidate.estScore;
+      const progress = rankProgress(chart.thresholds, meanScore);
+      const chanceDiff = recordDeck ? rankChance - recordDeck.rankChance : 0;
+      if (recordDeck && (rank < recordDeck.rank || (rank === recordDeck.rank &&
+        (chanceDiff < -1e-9 || (Math.abs(chanceDiff) <= 1e-9 && progress <= bestProgress))))) continue;
+
+      let cumulative = 0;
+      const [medianRank] = rankDist.find(([, p]) => (cumulative += p) >= 0.5 - 1e-9) || rankDist.at(-1);
+      const next = chart.thresholds.find(([r]) => r > rank);
+      recordDeck = {
+        ...candidate, sim, rank, rankName: RANK_NAMES[rank], rankChance, medianRank,
+        nextRankName: next ? RANK_NAMES[next[0]] : null,
+        nextNeedDisplayPower: next && meanScore > 0 ? Math.ceil((next[1] * power) / meanScore) : null,
+        allPerfectRank: sim ? scoreRankOf(chart.thresholds, sim.scores.at(-1)) : null,
+      };
+      bestProgress = progress;
+    }
+    if (!recordDeck) return { error: "no-charts", results: [], songs: [], skip: true, skipAuto: true };
+
+    const out = searchSkip({ ...input, skipRank: recordDeck.rank });
+    const bestAt = (rank) => searchSkip({ ...input, skipRank: rank, topK: 1 }).results[0];
+    const payoffAt = (rank) => {
+      const deck = rank === out.skipRank ? out.results[0] : bestAt(rank);
+      return deck ? { points: deck.points, items: deck.items, cp: deck.cp } : null;
+    };
+    return {
+      ...out, skipAuto: true, recordDeck,
+      recordSongCount: new Set(candidates.map((d) => d.chart.musicId)).size,
+      medianSkip: recordDeck.medianRank < recordDeck.rank ? payoffAt(recordDeck.medianRank) : null,
+      unplayedSkip: recordDeck.medianRank < 3 ? payoffAt(3) : null,
+    };
+  }
+
   /** Per-card event bonuses for display. */
   function describeEventBonus(m, eventId, v) {
     return cardEventBonus(eventEffects(m, eventId), v);
@@ -6354,7 +6401,7 @@
   const api = {
     TABLES, RANK_NAMES, buildMaster, memberView, snapView, plainDeck,memberLimits, snapLimit, makeContext, deckPower,
     leaderBonuses, cardEventBonus, eventEffects, eventHasChallenge, eventHasTry, eventSpecialSongs, describeEventBonus, payoff, boostRate, eventPoints, eventItems,
-    charts, rankThresholds, battleThresholds, battleRequiredScore, scoreRankOf, rankProgress, search, searchSkip, planEvent, currentEvent, perPowerFromMusicData, chartLengthsFromMusicData, musicView,
+    charts, rankThresholds, battleThresholds, battleRequiredScore, scoreRankOf, rankProgress, search, searchSkip, searchAutoSkip, planEvent, currentEvent, perPowerFromMusicData, chartLengthsFromMusicData, musicView,
     parseTime, comboBreakFactors, playShares, accuracyFactor, shareQuantiles, skillWeightsFromMusicData, skillFactor, skillKindOf, liveSkillTerms, liveSkillRate,
     battleFromMusicData, gekisouLevelsOf, battleRates, levelIncrement, memberGekisouInc, gekisouSkillRate, gekisouSupportMatch, gekisouSupportLevelRatio, gekisouSupportTerms, comboScope,
     gekisouSupportRate, gekisouSupportJustStack, justStackShare, widenedJustRate, justWindowRows, justWindowsOf, justProfile,

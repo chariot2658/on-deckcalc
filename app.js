@@ -317,24 +317,22 @@
           const out = Engine.searchSkip({ ...input, master: state.master, event });
           return { error: out.error, stats: out.stats, rate: out.rate, gekisou: null, random: false, skip: true, skipRank: out.skipRank, results: (out.results || []).map(Engine.plainDeck), songs: [] };
         }
-        const recOut = Engine.search({
+        const recordInput = {
           ...input, master: state.master, event, perPowerByScore: state.perPower, skillWeights: state.skillWeights, battle: null,
           lengthByScore: state.lengths, now: new Date(now), objective: "score", multi: null, perMinute: null, boosts: 0, cpValue: 0,
-          skip: false, musicIds: null, compareSongs: true, topK: 1,
-        });
+          skip: false, musicIds: null, compareSongs: true, topK: 1, songTopK: 3,
+        };
+        const recOut = Engine.search(recordInput);
         if (recOut.error || !recOut.results.length) {
           return { error: recOut.error || "no-charts", stats: recOut.stats, results: [], songs: [], skip: true, skipAuto: true };
         }
-        const cands = recOut.songs && recOut.songs.length ? recOut.songs : recOut.results;
-        const recordDeck = cands.slice().sort((a, b) => Engine.rankProgress(b.chart.thresholds, b.estScore) - Engine.rankProgress(a.chart.thresholds, a.estScore))[0];
-        const achievedRank = recordDeck.rank || 2;
-        const effectiveRank = Math.max(3, achievedRank);
-        const out = Engine.searchSkip({ ...input, master: state.master, event, skipRank: effectiveRank });
+        const candidates = recOut.songCandidates?.length ? recOut.songCandidates : recOut.songs;
+        const out = Engine.searchAutoSkip({ ...input, master: state.master, event }, candidates);
         return {
           error: out.error, stats: out.stats, rate: out.rate, gekisou: null, random: false,
-          skip: true, skipRank: effectiveRank, skipAuto: true, unplayedFallback: achievedRank < 3,
-          recordDeck: Engine.plainDeck(recordDeck), maxAllPerfectRank: null, meanAllPerfectRank: null,
-          results: (out.results || []).map(Engine.plainDeck), songs: [],
+          skip: true, skipRank: out.skipRank, skipAuto: true, recordSongCount: out.recordSongCount,
+          recordDeck: Engine.plainDeck(out.recordDeck), medianSkip: out.medianSkip, unplayedSkip: out.unplayedSkip,
+          results: out.results.map(Engine.plainDeck), songs: [],
         };
       }
       const out = Engine.search({ ...input, master: state.master, event, perPowerByScore: state.perPower, skillWeights: state.skillWeights, battle: state.battle, lengthByScore: state.lengths, now: new Date(now) });
@@ -950,9 +948,9 @@
     // A multiplayer score search ranks by the simulated score (d.sim): the search only estimates the Gekisou part.
     const shown = d.sim ? Math.round(d.sim.mean * d.accuracy) : d.estScore;
     const head = scoreMode
-      ? `<div class="rank-badge" title="${multi ? "激奏分數不看評級" : "這個分數在該曲的評級"}">${multi ? "—" : esc(d.rankName)}</div>
+      ? `<div class="rank-badge" title="${d.medianRank !== undefined ? "開紀錄的目標評級" : multi ? "激奏分數不看評級" : "這個分數在該曲的評級"}">${multi ? "—" : esc(d.rankName)}</div>
         <div><div class="big">預估${out.gekisou ? "激奏" : ""}分數 <span class="points">${fmt(shown)}</span></div>
-          <div class="small">${skillParts(d, true)}${d.sim && shown !== d.estScore ? `，模擬的激奏部分 ${shown > d.estScore ? "+" : ""}${fmt(shown - d.estScore)}` : ""}</div>
+          <div class="small">${skillParts(d, true)}${d.sim && shown !== d.estScore ? `，${out.gekisou ? "模擬的激奏部分" : "模擬較搜尋估分"} ${shown > d.estScore ? "+" : ""}${fmt(shown - d.estScore)}` : ""}</div>
           ${justLine(d, out)}
           ${comboRankLine(d)}
           <div class="muted small">${esc(label)} · 依你的準度的期望值（出場順序隨機）${out.input.mode === "challenge" || out.input.mode === "try" ? " · 含活動數值加成" : ""}</div></div>`
@@ -1120,26 +1118,28 @@
     const autoSkipNote = autoSkip
       ? (() => {
         const rec = out.recordDeck;
-        const chanceText = rec.rankChance !== undefined && rec.rankChance < 0.995 ? `（機率約 ${Math.round(rec.rankChance * 100)}%）` : "";
+        const chance = rec.rankChance * 100;
+        const chanceText = chance < 0.1 ? "低於 0.1%" : chance > 99.9 && chance < 100 - 1e-9 ? "超過 99.9%" : `${fmt(Math.round(chance * 10) / 10)}%`;
+        const rewards = (d) => `${fmt(d.points)} pt、${fmt(d.items)} 道具${d.cp ? `、${fmt(d.cp)} CP` : ""}`;
         const parts = [
-          `跳過模式（自動計算可達評級）：依你的準度（Perfect 率 ${s.perfectRate}%、每場斷 combo ${s.comboBreaks} 次）與等級上限，目前卡組${
-            out.unplayedFallback
-              ? `最高只達 <b>${esc(rec.rankName)}</b>，但未遊玩過的曲目直接跳過會給予 <b>C</b> 等級報酬，因此直接跳過即可，以下以 <b>C</b> 計算。`
-              : `最高可達到 <b>${esc(rec.rankName)}</b>${chanceText}（用下方「第一步：開紀錄隊」打 <b>${esc(musicTitle(rec.chart.musicId))}</b> ${DIFF_NAMES[rec.chart.difficulty]}）。`
-          }`,
+          `依目前準度和難度設定，比較 ${fmt(out.recordSongCount)} 首歌的候選隊伍。推薦打 <b>${esc(musicTitle(rec.chart.musicId))}</b> ${DIFF_NAMES[rec.chart.difficulty]}，有機會開出 <b>${esc(rec.rankName)}</b> 紀錄（單場估計 ${chanceText}）。`,
         ];
-        if (out.maxAllPerfectRank && out.maxAllPerfectRank > out.skipRank) {
-          const apLabel = RANK_LABEL[out.maxAllPerfectRank] || out.maxAllPerfectRank;
-          parts.push(`※ 若打全 Perfect 並刷到好的發動順序，開紀錄隊最高有機會衝上 <b>${esc(apLabel)}</b>（可參考下方模擬分數；若已達成，將上方「該曲歷史最高評級」改選「${esc(apLabel)}」即可查看對應收益）。`);
+        if (out.medianSkip) {
+          parts.push(`這支開紀錄隊的單場中位評級是 <b>${esc(RANK_LABEL[rec.medianRank])}</b>。如果目前的最高紀錄停在這一級，最佳跳過收益為 ${rewards(out.medianSkip)}。`);
         }
-        if (!out.snapSkills && out.snapError) {
-          parts.push(`<span class="warn">這次沒能模擬快照技能（${esc(out.snapError)}），開紀錄隊評級估計可能偏低或偏高。</span>`);
+        if (out.unplayedSkip) {
+          parts.push(`如果仍有未遊玩的曲目，可以直接跳過領取 <b>C</b> 級報酬，最佳跳過收益為 ${rewards(out.unplayedSkip)}。可在上方改選 C 查看配隊。`);
         }
-        parts.push(
-          out.input.mode === "challenge"
-            ? "挑戰演出的最高分數等級每期活動重置、不繼承，每期需先打這場開紀錄，之後再切第二步的純最高加成隊跳過。"
-            : "開完紀錄後（若以前已打過該評級則可略過第一步），之後跳過這首歌時切換成第二步的「跳過隊」即可。",
-        );
+        if (rec.allPerfectRank > out.skipRank) {
+          const apLabel = RANK_LABEL[rec.allPerfectRank];
+          parts.push(`若打出全 Perfect 且技能順序有利，這隊還有機會達到 <b>${esc(apLabel)}</b>。可在上方改選該評級查看收益。`);
+        }
+        if (out.snapError || out.recordError || !rec.sim) {
+          const detail = out.snapError || out.recordError;
+          parts.push(`<span class="warn">快照技能或分數模擬資料不完整，部分評級與機率採用估算${detail ? `（${esc(detail)}）` : ""}。</span>`);
+        }
+        parts.push("這裡依預估的評級計算。已有更高紀錄時，可在上方直接選該曲的歷史最高評級。");
+        if (out.input.mode === "challenge") parts.push("挑戰演出的最高評級每期重置。");
         parts.push(`跳過報酬只看該曲歷史最高評級與目前隊伍的活動加成，綜合力不影響跳過獎勵（僅在加成相同時用來排序）。搜尋了 ${fmt(out.stats ? out.stats.sets : 0)} 種成員組合，耗時 ${out.stats ? out.stats.ms : "?"} ms。`);
         return `<p class="note">${parts.join("<br>")}</p>`;
       })()
@@ -1151,7 +1151,7 @@
         : out.input.objective === "score" ? scoreNote(out, hasSongs) : null;
     const gaps = note ? "" : gapNote(out);
     const recordSection = autoSkip
-      ? `<h3 style="margin:14px 0 8px;font-size:14px">第一步：${out.unplayedFallback ? "免打開紀錄（未遊玩直接跳過即可拿 C；以下為目前最強開紀錄參考隊）" : `開紀錄隊（先用這隊打這首歌解鎖 ${esc(out.recordDeck.rankName)} 評級）`}</h3>${deckCard(out.recordDeck, "開紀錄", "rec", "每場", recordOut)}<h3 style="margin:14px 0 8px;font-size:14px">第二步：跳過隊（純最高加成，依 ${esc(skipRankLabel)} 結算）</h3>`
+      ? `<h3 style="margin:14px 0 8px;font-size:14px">開紀錄隊（目標 ${esc(skipRankLabel)}）</h3>${deckCard(out.recordDeck, "開紀錄", "rec", "每場", recordOut)}<h3 style="margin:14px 0 8px;font-size:14px">跳過隊（該曲已有 ${esc(skipRankLabel)} 紀錄時）</h3>`
       : "";
     el.innerHTML = `<div class="panel">
         <h2>結果</h2>
