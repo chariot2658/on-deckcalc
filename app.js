@@ -542,7 +542,7 @@
     const saved = savedOf(s);
     const arena = s.mode === "arena";
     const score = s.objective === "score";
-    const canSkip = (s.mode === "normal" || s.mode === "challenge") && !score;
+    const canSkip = (s.mode === "normal" || s.mode === "challenge" || s.mode === "try") && !score;
     const isSkip = canSkip && !!s.skip;
     const isManualSkip = isSkip && s.skipRank > 0;
     const knownOpp = s.multiOpponents === "known";
@@ -585,11 +585,11 @@
             <select id="scoreSong">${scoreSongOptions(s, ev)}</select></label>
           <label class="field" ${((s.mode === "normal" || s.mode === "try") && !score) || arena ? "" : "hidden"}><span>加成道具（LB）用量</span>
             <input type="number" id="boosts" min="0" max="10" value="${s.boosts}"></label>
-          <div class="field" ${s.mode === "normal" || (s.mode === "challenge" && !score) ? "" : "hidden"}><span>遊玩方式</span>
+          <div class="field" ${s.mode === "normal" || ((s.mode === "challenge" || s.mode === "try") && !score) ? "" : "hidden"}><span>遊玩方式</span>
             <div class="chips">
               <label><input type="radio" name="multi" value="solo" ${!isSkip && !(s.mode === "normal" && s.multi) ? "checked" : ""}>單人</label>
               ${s.mode === "normal" ? `<label><input type="radio" name="multi" value="multi" ${!isSkip && s.multi ? "checked" : ""}>多人（激奏）</label>` : ""}
-              ${canSkip ? `<label title="Ver.1.2.0 起跳過改為依「該曲歷史最高分數等級」結算（未玩過為 C、挑戰演出每期重置），建議先用高分隊手動打過，再切純最高加成隊跳過"><input type="radio" name="multi" value="skip" ${isSkip ? "checked" : ""}>跳過（純最高加成）</label>` : ""}
+              ${canSkip ? `<label title="Ver.1.2.0 起跳過改為依「該曲歷史最高分數等級」結算（未玩過為 C、挑戰演出每期重置；試煉樂曲也能跳過，報酬和一般 Live 一樣），建議先用高分隊手動打過，再切純最高加成隊跳過"><input type="radio" name="multi" value="skip" ${isSkip ? "checked" : ""}>跳過（純最高加成）</label>` : ""}
             </div>
           </div>
           <label class="field" ${isSkip ? "" : "hidden"} title="自動：依目前卡組與準度計算最高可達評級，並列出開紀錄隊；手動（SS～D）：直接依指定歷史最高評級計算純加成跳過隊"><span>該曲歷史最高評級</span>
@@ -773,7 +773,7 @@
   };
   const randomSongOf = (s) => multiSongOf(s) === "random";
   const savedOf = (s) => multiSongOf(s) === "saved";
-  const isSkipOf = (s) => (s.mode === "normal" || s.mode === "challenge") && s.objective !== "score" && !!s.skip;
+  const isSkipOf = (s) => (s.mode === "normal" || s.mode === "challenge" || s.mode === "try") && s.objective !== "score" && !!s.skip;
   const runLabel = (s) => (s.mode === "arena" ? "計算激奏舞台隊伍" : isSkipOf(s) ? "計算跳過隊伍（純最高加成）" : savedOf(s) ? "計算預存隊伍" : "計算最佳配隊");
 
   // 激奏舞台: the chosen league's rule (Engine.arenaRule) now and on the coming days, the songs and owned members it
@@ -992,7 +992,7 @@
   }
 
   function skipSide(d, out) {
-    const modeText = out.input.mode === "challenge" ? "挑戰演出跳過" : "自由演出跳過";
+    const modeText = out.input.mode === "challenge" ? "挑戰演出跳過" : out.input.mode === "try" ? "試煉樂曲跳過" : "自由演出跳過";
     return `<div><b>${modeText}</b>（不打歌）</div>
       <div class="small">依歷史最高評級 <b>${esc(d.rankName)}</b> 結算</div>
       <div class="small muted">編成綜合力 ${fmt(d.displayPower)}（不影響跳過獎勵，僅作同加成排序）</div>`;
@@ -1145,7 +1145,9 @@
         parts.push(
           out.input.mode === "challenge"
             ? "挑戰演出的最高分數等級每期活動重置、不繼承，每期需先打這場開紀錄，之後再切第二步的純最高加成隊跳過。"
-            : "開完紀錄後（若以前已打過該評級則可略過第一步），之後跳過這首歌時切換成第二步的「跳過隊」即可。",
+            : out.input.mode === "try"
+              ? "試煉樂曲有自己的最高分紀錄（和一般 Live 的同一首歌分開），先用第一步的開紀錄隊在試煉樂曲打一次，之後再切第二步的純最高加成隊跳過；試煉樂曲跳過的活動 pt 和道具和一般 Live 一樣算。"
+              : "開完紀錄後（若以前已打過該評級則可略過第一步），之後跳過這首歌時切換成第二步的「跳過隊」即可。",
         );
         parts.push(`跳過報酬只看該曲歷史最高評級與目前隊伍的活動加成，綜合力不影響跳過獎勵（僅在加成相同時用來排序）。搜尋了 ${fmt(out.stats ? out.stats.sets : 0)} 種成員組合，耗時 ${out.stats ? out.stats.ms : "?"} ms。`);
         return `<p class="note">${parts.join("<br>")}</p>`;
@@ -1154,7 +1156,7 @@
     const note = autoSkip
       ? autoSkipNote
       : out.skip
-        ? `<p class="note">跳過模式（Ver.1.2.0 起）：不需打歌，直接依該曲<b>已達成的歷史最高分數等級（${esc(skipRankLabel)}）</b>結算，並套用目前編隊的活動加成（綜合力不影響跳過獎勵，僅在加成相同時用來比較順位）。<br>注意事項：未遊玩過的樂曲直接跳過僅給予 C 等級報酬；挑戰演出的最高分數等級每期活動重置、不繼承；跳過不會視為通關，也不會刷新最高分紀錄。建議先用高分隊手動打出高評級，再切換為此純加成隊使用跳過。<br>搜尋了 ${fmt(out.stats ? out.stats.sets : 0)} 種成員組合，耗時 ${out.stats ? out.stats.ms : "?"} ms。</p>`
+        ? `<p class="note">跳過模式（Ver.1.2.0 起）：不需打歌，直接依該曲<b>已達成的歷史最高分數等級（${esc(skipRankLabel)}）</b>結算，並套用目前編隊的活動加成（綜合力不影響跳過獎勵，僅在加成相同時用來比較順位）。<br>注意事項：未遊玩過的樂曲直接跳過僅給予 C 等級報酬；挑戰演出的最高分數等級每期活動重置、不繼承；${out.input.mode === "try" ? "試煉樂曲有自己的最高分紀錄（和一般 Live 的同一首歌分開），跳過的活動 pt 和道具和一般 Live 一樣算；" : ""}跳過不會視為通關，也不會刷新最高分紀錄。建議先用高分隊手動打出高評級，再切換為此純加成隊使用跳過。<br>搜尋了 ${fmt(out.stats ? out.stats.sets : 0)} 種成員組合，耗時 ${out.stats ? out.stats.ms : "?"} ms。</p>`
         : out.input.objective === "score" ? scoreNote(out, hasSongs) : null;
     const gaps = note ? "" : gapNote(out);
     const recordSection = autoSkip

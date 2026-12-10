@@ -237,6 +237,8 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
     { event: ev8, mode: "normal", objective: "points", boosts: 3, skipRank: 7, cpValue: 22 },
     { event: ev8, mode: "normal", objective: "items", boosts: 0, skipRank: 3, cpValue: 22 },
     { event: ev8, mode: "normal", objective: "points", boosts: 0, skipRank: 6, cpValue: 0 },
+    { event: ev8, mode: "try", objective: "points", boosts: 10, skipRank: 7, cpValue: 22 },
+    { event: ev8, mode: "try", objective: "items", boosts: 1, skipRank: 5, cpValue: 22 },
   ];
   for (const c of cases) {
     const got = E.searchSkip({
@@ -252,6 +254,24 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
     assert.strictEqual(top.cp, ref.cp, `cp ev=${c.event._id} ${c.mode}`);
   }
   console.log(`searchSkip matched brute force on all ${cases.length} cases`);
+}
+
+// 7b. A try song can be skipped (results/IMG_0199–0204, 2026-12-11, 影色舞 EXPERT, event 8): played at 1 LB it scored
+// SS (8923987) and paid 4162 pt / 6682 items at +122% / +230% (the 試煉達成報酬 +6000 apart); skipped right after at
+// 10 LB it paid 61781 pt / 76950 items at +229.5% (shown +229%) / +280%: SS on the normal live's tables either way.
+{
+  const pay = E.payoff(m, ev8, "try");
+  const pt = (bonus, boosts) => E.eventPoints(bonus, E.boostRate(m, "try", boosts), pay.points.get(7));
+  const it = (bonus, boosts) => E.eventItems(pay.items.get(7), bonus, E.boostRate(m, "try", boosts));
+  assert.deepStrictEqual([pt(12200, 1), it(23000, 1)], [4162, 6682], "IMG_0202: try live, SS, 1 LB");
+  assert.deepStrictEqual([pt(22950, 10), it(28000, 10)], [61781, 76950], "IMG_0204: try song skipped, SS, 10 LB");
+  // The same deck pays the same as a normal live's skip; mode "try" adds the parameter bonus to the power (ties only).
+  const base = { master: m, event: ev8, objective: "points", boosts: 10, skipRank: 7, members: roster.members, snaps: roster.snaps, player: roster.player, cpValue: 22, topK: 1 };
+  const tryTop = E.searchSkip({ ...base, mode: "try" }).results[0];
+  const normalTop = E.searchSkip({ ...base, mode: "normal" }).results[0];
+  assert.deepStrictEqual([tryTop.points, tryTop.items, tryTop.cp], [normalTop.points, normalTop.items, 0], "try skip pays as a normal skip");
+  assert.ok(tryTop.power >= normalTop.power, "try skip power includes the parameter bonus");
+  console.log(`try song skip: IMG_0202/0204 payouts reproduced; my-roster ${tryTop.points} pt / ${tryTop.items} items at 10 LB`);
 }
 
 // 8. Full-roster searchSkip benchmark & theoretical max check
@@ -288,9 +308,10 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
   assert.strictEqual(E.rankProgress(th, 7000000), 7 + 1 + 1);
 }
 
-// 10. Auto-skip pipeline on my-roster.json (Event 8 normal & Event 1 challenge)
+// 10. Auto-skip pipeline on my-roster.json (Event 8 normal and try songs & Event 1 challenge)
 {
-  for (const [ev, mode, expectedRank] of [[ev8, "normal", 4], [ev1, "challenge", 4]]) {
+  const trySongs = new Set(E.eventSpecialSongs(m, ev8, "try").map((r) => r.musicId));
+  for (const [ev, mode, expectedRank] of [[ev8, "normal", 4], [ev8, "try", 4], [ev1, "challenge", 4]]) {
     const recOut = E.search({
       master: m, event: ev, mode, objective: "score",
       members: roster.members, snaps: roster.snaps, player: roster.player,
@@ -300,6 +321,7 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
     });
     const recordDeck = recOut.songs.slice().sort((a, b) => E.rankProgress(b.chart.thresholds, b.estScore) - E.rankProgress(a.chart.thresholds, a.estScore))[0];
     assert.strictEqual(recordDeck.rank, expectedRank, `${mode} auto recordDeck rank`);
+    if (mode === "try") assert.ok(trySongs.has(recordDeck.chart.musicId), "try: the record is set on a try song");
     const effectiveRank = Math.max(3, recordDeck.rank);
     const skipOut = E.searchSkip({
       master: m, event: ev, mode, objective: "points", boosts: mode === "challenge" ? 200 : 3,
@@ -309,7 +331,7 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
     assert.strictEqual(skipOut.skipRank, expectedRank);
     assert.strictEqual(skipOut.results[0].rank, expectedRank);
   }
-  console.log("auto-skip pipeline (Event 8 normal & Event 1 challenge): ok");
+  console.log("auto-skip pipeline (Event 8 normal and try songs & Event 1 challenge): ok");
 }
 
 // 11. Unplayed fallback: a weak 5-card Lv1 roster reaching only D (rank 2) yields effectiveRank = 3 (C)
