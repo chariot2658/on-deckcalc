@@ -334,3 +334,265 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
   assert.strictEqual(skipOut.results[0].rank, 3);
   console.log("unplayed fallback D -> C: ok");
 }
+
+// 12. Trial Helper: chartNotesFromMusicData & trialHelper across all 6 goals + pairing + filters
+{
+  const chartNotes = E.chartNotesFromMusicData(md);
+  const lengths = E.chartLengthsFromMusicData(md);
+  const battle = E.battleFromMusicData(md);
+  assert.ok(chartNotes.size > 0, "chartNotes populated from music-data");
+  assert.deepStrictEqual(chartNotes.get(10000103), { total: 822, judged: 768 });
+
+  const now = new Date("2026-12-09T15:00:00");
+  for (const goal of ["just", "combo", "luck", "life", "judge", "fc"]) {
+    const res = E.trialHelper({
+      master: m, goal, ownedOnly: false, members: roster.members, snaps: roster.snaps,
+      battle, chartNotes, lengths, now,
+    });
+    assert.strictEqual(res.goal, goal);
+    assert.strictEqual(res.slots.length, 5, `${goal} returns 5 paired slots`);
+    const slotChars = new Set(res.slots.map((sl) => sl.member && sl.member.characterId).filter(Boolean));
+    assert.strictEqual(slotChars.size, 5, `${goal} paired slots have 5 distinct characters`);
+    if (goal === "life" || goal === "judge" || goal === "fc") {
+      assert.strictEqual(res.coreMemberCount, 0, `${goal} has no core member helper skills`);
+      assert.strictEqual(res.allMembers.length, 0);
+      assert.ok(res.topMembers.every((x) => x.filler), `${goal} topMembers are band-match fillers`);
+    } else {
+      // A member without the goal's skill may take a slot when it lets a snap match its band.
+      assert.ok(res.coreMemberCount >= 4, `${goal} full pool has 4+ core members (${res.coreMemberCount})`);
+      assert.ok(res.allMembers[0].score >= res.allMembers[res.allMembers.length - 1].score, `${goal} members sorted desc`);
+      assert.ok(res.deckChart && res.deckChart.estimate.max > 0, `${goal} deck built on a chart with an estimate`);
+      assert.strictEqual(res.charts[0].scoreId, res.deckChart.scoreId, `${goal} deck built on the best chart`);
+    }
+    // Only snaps that do something for the goal (FULL COMBO: #75 alone); the other slots stay free.
+    assert.ok(res.topSnaps.length === (goal === "fc" ? 1 : 5), `${goal} topSnaps: ${res.topSnaps.length}`);
+    assert.ok(res.topSnaps.every((x) => res.slots.some((sl) => sl.snap && sl.snap.id === x.id)), `${goal} topSnaps are the deck's`);
+    assert.ok(res.charts.length > 0, `${goal} charts present`);
+    const known = res.charts.filter((c) => c.primary != null);
+    assert.ok(known.length > 0, `${goal} has measured charts`);
+    for (let i = 1; i < known.length; i++) {
+      if (goal === "life" || goal === "judge" || goal === "fc") assert.ok(known[i - 1].primary <= known[i].primary, `${goal} charts sorted asc`);
+      else assert.ok(known[i - 1].primary >= known[i].primary, `${goal} charts sorted desc by single-section rangeMax`);
+    }
+  }
+
+  const ownedMIds = new Set(roster.members.map((x) => x.id));
+  const ownedSIds = new Set(roster.snaps.map((x) => x.id));
+  const filtered = E.trialHelper({
+    master: m, goal: "just", ownedOnly: true, members: roster.members, snaps: roster.snaps,
+    battle, chartNotes, lengths, minLevel: 15, maxLevel: 24, difficulties: ["hard"], bandId: 1, now,
+  });
+  assert.ok(filtered.allMembers.every((x) => ownedMIds.has(x.id)), "ownedOnly members");
+  assert.ok(filtered.allSnaps.every((x) => ownedSIds.has(x.id)), "ownedOnly snaps");
+  assert.ok(filtered.charts.length > 0, "filtered bandId=1 hard 15..24 has JUST charts");
+  assert.ok(
+    filtered.charts.every((c) => c.difficulty === "hard" && c.level >= 15 && c.level <= 24 && c.bandIds.includes(1)),
+    "chart filters respected",
+  );
+
+  // Skill grouping, judge vs fc split, single-section chart sorting, and optimal slot pairing
+  const justRes = E.trialHelper({ master: m, goal: "just", battle, chartNotes, lengths, now });
+  const m51 = justRes.allMembers.find((x) => x.id === 51);
+  assert.ok(m51 && m51.effects.length === 1 && m51.effects[0].includes("+2～+4"), `member #51 grouped: ${m51 && m51.effects}`);
+  const s52 = justRes.allSnaps.find((x) => x.id === 52);
+  assert.ok(s52 && s52.effects[0].includes("20") && !s52.effects[0].includes("（（"), `snap #52 clean: ${s52 && s52.effects}`);
+
+  const comboRes = E.trialHelper({ master: m, goal: "combo", battle, chartNotes, lengths, now });
+  assert.strictEqual(comboRes.charts[0].rangeMax, 308, "combo chart sorted by single-section max (Odd Dice 308)");
+
+  const luckRes = E.trialHelper({ master: m, goal: "luck", battle, chartNotes, lengths, now });
+  assert.strictEqual(luckRes.charts[0].rangeMax, 253, "luck chart sorted by single-section max (253)");
+  const s75Luck = luckRes.allSnaps.find((x) => x.id === 75);
+  assert.ok(
+    s75Luck && s75Luck.effects[0].includes("SUPER LUCKY") && s75Luck.effects[0].includes("LUCKY 以上") && (s75Luck.effects[0].match(/（/g) || []).length <= 1,
+    `snap #75 luck clean: ${s75Luck && s75Luck.effects}`,
+  );
+
+  const judgeRes = E.trialHelper({ master: m, goal: "judge", battle, chartNotes, lengths, now });
+  assert.ok(!judgeRes.allSnaps.some((x) => x.id === 75), "judge goal excludes #75 COMBO支援 (val=3)");
+  const s66Judge = judgeRes.allSnaps.find((x) => x.id === 66);
+  assert.ok(s66Judge && s66Judge.effects[0].includes("GREAT・GOOD 轉 PERFECT") && s66Judge.effects[0].includes("非同團僅 GREAT"), `snap #66 judge GOOD+GREAT: ${s66Judge && s66Judge.effects}`);
+
+  const fcRes = E.trialHelper({ master: m, goal: "fc", battle, chartNotes, lengths, now });
+  assert.strictEqual(fcRes.coreSnapCount, 1, "fc goal has #75 as sole core COMBO支援 snap");
+  assert.strictEqual(fcRes.topSnaps[0].id, 75);
+  assert.ok(fcRes.topSnaps[0].effects[0].includes("BAD・MISS 轉 GOOD") && fcRes.topSnaps[0].effects[0].includes("不斷 COMBO") && (fcRes.topSnaps[0].effects[0].match(/（/g) || []).length <= 1, `snap #75 fc desc: ${fcRes.topSnaps[0].effects}`);
+  const fc75Slot = fcRes.slots.find((sl) => sl.snap && sl.snap.id === 75);
+  assert.ok(fc75Slot && fc75Slot.bandMatched && fc75Slot.member && fc75Slot.member.bandId === 1, "snap #75 auto-paired with MyGO!!!!! member");
+
+  // LIFE, judgements and FULL COMBO: the deck the snap value rates highest, each snap beside a member of its band.
+  const lifeRes = E.trialHelper({ master: m, goal: "life", battle, chartNotes, lengths, now });
+  assert.ok(lifeRes.slots.filter((sl) => sl.snap).every((sl) => sl.bandMatched), "LIFE: every snap band-matched");
+  assert.ok(lifeRes.slots.some((sl) => sl.snap && sl.snap.id === 75), "LIFE: #75 (BAD・MISS → GOOD costs no LIFE)");
+  // Heals go up to twice the LIFE: 1000 LIFE of headroom over a 1000 mission, and #75 band-matched at rank 5 saves 12.
+  assert.strictEqual(lifeRes.snapSummary.conv, 12);
+  assert.strictEqual(lifeRes.snapSummary.tolerable, 10 + 12, `LIFE tolerable: ${JSON.stringify(lifeRes.snapSummary)}`);
+  const life200 = E.trialHelper({ master: m, goal: "life", count: 200, battle, chartNotes, lengths, now });
+  assert.strictEqual(life200.snapSummary.tolerable, 18 + 12, "LIFE 200: (2000 − 200) / 100 MISSes + 12");
+  // Band matching: snap 60 heals 900 beside its band, 450 elsewhere.
+  const s60 = lifeRes.allSnaps.find((x) => x.id === 60);
+  const any = (pred) => [...m.memberCards.values()].map((c) => ({ id: c._id, characterId: c._characterID, view: E.memberView(m, { id: c._id, level: 1 }, {}) })).find(pred);
+  const healOf = (mem) => {
+    const sl = [{ member: mem, snap: { rows: [...(m.supportSkillEffects.get(m.snaps.get(60)._supportSkillId01 + ":5") || [])] } }];
+    return E.trialSnapValue(m, "life", sl, {}).heal;
+  };
+  const healIn = healOf(any((x) => s60.matchBandIds.includes(x.view.bandId)));
+  const healOut = healOf(any((x) => !s60.matchBandIds.includes(x.view.bandId)));
+  assert.deepStrictEqual([healIn, healOut], [900, 450], "snap 60 heal by band");
+  const judgeGoodRes = E.trialHelper({ master: m, goal: "judge", notesJudgement: 3, battle, chartNotes, lengths, now });
+  assert.ok(judgeGoodRes.slots.filter((sl) => sl.snap).every((sl) => sl.bandMatched), "GOOD以下: GOOD turns only band-matched");
+  const judgeEst = E.trialHelper({ master: m, goal: "judge", notesJudgement: 4, perfectRate: 0.95, battle, chartNotes, lengths, now });
+  const ch = judgeEst.charts.find((c) => c.estimate != null && c.judgedNotes > 500);
+  assert.ok(ch && ch.estimate < ch.judgedNotes * 0.05 && ch.estimate > ch.judgedNotes * 0.05 - 5 * 8, `judge estimate: ${ch && ch.estimate}`);
+  assert.strictEqual(fcRes.snapSummary.conv, 12, "FULL COMBO: #75 band-matched saves 12 BAD/MISS");
+
+  // Auto-fill when < 5 owned cards match + matchBandIds
+  const s37Luck = luckRes.allSnaps.find((x) => x.id === 37);
+  assert.ok(s37Luck && s37Luck.matchBandIds.length > 0, "snap #37 has matchBandIds");
+  const luckSnapIds = [37, 42, 44];
+  const fallbackSnapIds = [52, 54, 63];
+  const justMIds = justRes.topMembers.slice(0, 2).map((x) => x.id);
+  const justChars = new Set(justMIds.map((id) => m.memberCards.get(id)._characterID));
+  const matchBand = s37Luck.matchBandIds[0];
+  const fillerM = [...m.memberCards.values()].filter((c) => !justRes.allMembers.some((x) => x.id === c._id) && !justChars.has(c._characterID));
+  const bandFiller = fillerM.find((c) => (m.characters.get(c._characterID) || {})._bandID === matchBand);
+  const otherFillers = fillerM.filter((c) => c._characterID !== (bandFiller && bandFiller._characterID) && (m.characters.get(c._characterID) || {})._bandID !== matchBand).slice(0, 3);
+  const smallRosterM = [...justMIds, ...(bandFiller ? [bandFiller._id] : []), ...otherFillers.map((c) => c._id)]
+    .map((id) => ({ id, level: 60, awake: 5, rank: 5, skillLevel: 5, gekisouSkillLevel: 5 }));
+  const smallRosterS = [...luckSnapIds, ...fallbackSnapIds].map((id) => ({ id, level: 50, rank: 5 }));
+
+  const filledLuck = E.trialHelper({
+    master: m, goal: "luck", ownedOnly: true, members: smallRosterM, snaps: smallRosterS, battle, chartNotes, lengths, now,
+  });
+  assert.strictEqual(filledLuck.coreSnapCount, 3, "only 3 core LUCK snaps owned");
+  assert.strictEqual(filledLuck.allSnaps.length, 3, "allSnaps keeps core cards only");
+  // No member wants LIFE (2001), so the heal snaps stay out and two snap slots are left free.
+  assert.ok(!filledLuck.slots.some((sl) => sl.member && sl.member.lifeCond), "no LIFE-conditioned member");
+  assert.strictEqual(filledLuck.topSnaps.length, 3, "free snap slots stay empty");
+  assert.ok(filledLuck.topSnaps.every((s) => !s.filler), "only core snaps");
+
+  const filledJust = E.trialHelper({
+    master: m, goal: "just", ownedOnly: true, members: smallRosterM, snaps: smallRosterS, battle, chartNotes, lengths, now,
+  });
+  assert.strictEqual(filledJust.coreMemberCount, 2, "only 2 core JUST members owned");
+  assert.strictEqual(filledJust.allMembers.length, 2, "allMembers keeps core cards only");
+  assert.strictEqual(filledJust.topMembers.length, 5, "topMembers auto-filled to 5");
+  assert.strictEqual(new Set(filledJust.topMembers.map((x) => x.characterId)).size, 5, "auto-filled members have 5 distinct characters");
+
+  // Band-match priority check using core snap #37 (luck): ensure bandFiller comes before non-matching fillers
+  const luckSet = new Set(luckRes.allMembers.map((x) => x.id));
+  const luckBandFiller = [...m.memberCards.values()].find((c) => !luckSet.has(c._id) && (m.characters.get(c._characterID) || {})._bandID === matchBand);
+  const luckOtherFillers = [...m.memberCards.values()].filter((c) => !luckSet.has(c._id) && (m.characters.get(c._characterID) || {})._bandID !== matchBand).slice(0, 2);
+  if (luckBandFiller && luckOtherFillers.length >= 2) {
+    const testM = [luckBandFiller, ...luckOtherFillers].map((c) => ({ id: c._id, level: 60, awake: 5, rank: 5, skillLevel: 5, gekisouSkillLevel: 5 }));
+    const filledLuckM = E.trialHelper({
+      master: m, goal: "luck", ownedOnly: true, members: testM, snaps: [{ id: 37, level: 50, rank: 5 }], battle, chartNotes, lengths, now,
+    });
+    const firstFiller = filledLuckM.topMembers.find((x) => x.filler);
+    assert.ok(firstFiller && firstFiller.bandId === matchBand && firstFiller.fillerLabel === "同團搭配", "band-matching filler prioritized");
+    const s37Slot = filledLuckM.slots.find((sl) => sl.snap && sl.snap.id === 37);
+    assert.ok(s37Slot && s37Slot.bandMatched && s37Slot.member.bandId === matchBand, "slot paired #37 with band-matching member");
+  }
+
+  // MasterTryMission presets + tryMusicOnly / minNotes chart filtering + _fullComboCount fallback
+  const fcMissions = E.trialMissions(m, ev8, "fc");
+  assert.strictEqual(fcMissions.length, 15, "Event 8 has 15 fc missions");
+  const fcLv8 = fcMissions.find((x) => x.level === 8);
+  assert.ok(fcLv8 && fcLv8.minNotes === 300 && !fcLv8.isFullCombo, "fc Lv8 max combo 300");
+  const fcEx11 = fcMissions.find((x) => x.level === 11);
+  assert.ok(fcEx11 && fcEx11.tryMusicOnly && fcEx11.isEx && fcEx11.difficulties.join(",") === "hard,expert", "fc EX11 tryOnly HARD+");
+  const fcEx12 = fcMissions.find((x) => x.level === 12);
+  assert.ok(fcEx12 && fcEx12.bandId === 1 && fcEx12.minLevel === 25, "fc EX12 MyGO Lv25+");
+  const fcEx15 = fcMissions.find((x) => x.level === 15);
+  assert.ok(fcEx15 && fcEx15.minLevel === 28 && fcEx15.isFullCombo, "fc EX15 Lv28+ FC");
+
+  const lifeMissions = E.trialMissions(m, ev8, "life");
+  assert.ok(lifeMissions.some((x) => x.level === 11 && x.tryMusicOnly && x.difficulties.join(",") === "hard,expert"));
+  assert.ok(lifeMissions.some((x) => x.level === 15 && x.minLevel === 28));
+
+  const judgeMissions = E.trialMissions(m, ev8, "judge");
+  const judgeLv9 = judgeMissions.find((x) => x.level === 9);
+  const judgeEx15 = judgeMissions.find((x) => x.level === 15);
+  assert.ok(judgeLv9 && judgeLv9.notesJudgement === 3 && judgeLv9.minLevel === 18, "judge Lv9 GOOD<=50 Lv18+");
+  assert.ok(judgeEx15 && judgeEx15.notesJudgement === 4 && judgeEx15.minLevel === 28, "judge EX15 GREAT<=30 Lv28+");
+
+  const trySongsOnly = E.trialHelper({
+    master: m, goal: "fc", musicIds: E.eventSpecialSongs(m, ev8, "try").map((r) => r.musicId),
+    difficulties: ["hard", "expert"], chartNotes, lengths, now,
+  });
+  const tryIdSet = new Set(E.eventSpecialSongs(m, ev8, "try").map((r) => r.musicId));
+  assert.ok(trySongsOnly.charts.length === 6 && trySongsOnly.charts.every((c) => tryIdSet.has(c.musicId)), "musicIds filters strictly to 3 Event 8 try songs (6 HARD/EXPERT charts)");
+
+  const combo300 = E.trialHelper({ master: m, goal: "fc", minNotes: 300, chartNotes: null, lengths, now });
+  assert.ok(combo300.charts.length > 0 && combo300.charts.every((c) => c.judgedNotes >= 300), "minNotes + _fullComboCount fallback works without music-data");
+
+  // Texts read the effect rows: 13002's cap (gk10: 4 steps, gk11: 5), 12004's targets, 11005's chance.
+  const memberWith = (res, gkId) => res.allMembers.find((x) => m.memberCards.get(x.id)._gekisouSkillID === gkId);
+  const gk10 = memberWith(justRes, 10);
+  const gk11 = memberWith(justRes, 11);
+  assert.ok(gk10 && gk10.effects.some((x) => x.includes("最多 4 次")), `gk10 text: ${gk10 && gk10.effects}`);
+  assert.ok(gk11 && gk11.effects.some((x) => x.includes("最多 5 次")), `gk11 text: ${gk11 && gk11.effects}`);
+  assert.ok(s75Luck.effects[0].includes("% 機率"), `11005 shows its chance: ${s75Luck.effects}`);
+  // COMBO: snaps keep the Gekisou COMBO (12004, BAD・MISS → GOOD); GREAT → PERFECT does nothing for it.
+  assert.ok(comboRes.allSnaps.every((x) => !x.effects.some((e) => e.includes("轉 PERFECT"))), "combo lists no GREAT → PERFECT snaps");
+  assert.ok(comboRes.allSnaps.some((x) => x.id === 75 && x.effects.some((e) => e.includes("BAD・MISS 轉 GOOD"))), "combo lists #75 (BAD・MISS → GOOD)");
+  assert.ok(comboRes.allSnaps.some((x) => x.effects.some((e) => e.includes("BAD・MISS 不斷激奏 COMBO"))), "12004 band rows protect BAD too");
+  // GOOD以下 missions: only the rows turning GOOD into PERFECT (band-matched) help.
+  const judgeGood = E.trialHelper({ master: m, goal: "judge", notesJudgement: 3, battle, chartNotes, lengths, now });
+  assert.ok(judgeGood.allSnaps.length > 0 && judgeGood.allSnaps.every((x) => x.effects.some((e) => e.includes("GOOD"))), "GOOD以下 lists GOOD snaps only");
+  assert.ok(judgeGood.allSnaps.length < judgeRes.allSnaps.length, "GOOD以下 drops GREAT-only snaps");
+  // LUCK: a member giving LUCK pt per LUCKY RUSH is in the deck (it multiplies the gauge members' lotteries).
+  assert.ok(luckRes.slots.some((sl) => sl.member && (sl.member.effects || []).some((e) => e.includes("LUCKY RUSH 中選時"))), "luck deck has a LUCKY RUSH pt member");
+  // Gekisou missions parse as counts per range.
+  const justMissions = E.trialMissions(m, ev8, "just");
+  assert.strictEqual(justMissions.length, 15);
+  assert.strictEqual(justMissions.find((x) => x.level === 15).count, 350, "JUST EX15: 350 in one range");
+  assert.strictEqual(E.trialMissions(m, ev8, "luck").find((x) => x.level === 15).count, 1250);
+
+  console.log("trialHelper (6 goals, fc split, paired slots, estimated charts, trialMissions, auto-fill): ok");
+}
+
+// 13. Trial estimates vs the replay: the deck the helper builds for the preset roster, on its chart, per range.
+(async () => {
+  const loadReplay = require("./replay.js");
+  const S = require("../simulate.js");
+  const session = await loadReplay();
+  if (!session) {
+    console.log("trial estimates vs replay: skipped (no replay data; node test/fetch-replay.js)");
+    return;
+  }
+  const battle = E.battleFromMusicData(md);
+  const chartNotes = E.chartNotesFromMusicData(md);
+  const lengths = E.chartLengthsFromMusicData(md);
+  const field = { just: "justCount", combo: "combo", luck: "luckPoints" };
+  const ownS = new Map(roster.snaps.map((x) => [x.id, x]));
+  const ownM = new Map(roster.members.map((x) => [x.id, x]));
+  for (const [goal, justRate] of [["just", 0.05], ["just", 0.3], ["combo", 0], ["luck", 0]]) {
+    const res = E.trialHelper({ master: m, goal, ownedOnly: true, members: roster.members, snaps: roster.snaps, battle, chartNotes, lengths, justRate, now: new Date("2026-12-09T15:00:00") });
+    const sid = res.deckChart.scoreId;
+    const members = res.slots.map((sl) => ({ ...ownM.get(sl.member.id) }));
+    const snaps = res.slots.map((sl) => (sl.snap ? { ...ownS.get(sl.snap.id) } : null));
+    const est = E.trialEstimate(m, goal, battle, sid, members, snaps, justRate);
+    assert.ok(Math.abs(est.max - res.deckChart.estimate.max) < 1e-6, `${goal}: trialEstimate = the helper's estimate`);
+    const mv = members.map((o) => E.memberView(m, o, {}));
+    const sv = snaps.map((o) => (o ? E.snapView(m, o) : null));
+    const justBoost = E.justTimeline(E.deckJustProfile(m, mv, sv), justRate);
+    const b = battle.byScore.get(sid);
+    const seeds = goal === "luck" ? S.luckSeeds(b.replaySeeds || [], 32) : [(b.replaySeeds || [0])[0]];
+    const tpl = JSON.parse(session.template(sid, 600000, 60));
+    const perf = S.performers(m, members, snaps);
+    const sim = [0, 0, 0];
+    for (const seed of seeds) {
+      const req = S.gekisouRequest(session, tpl, sid, { ranks: [3, 3, 3], justRate, justTypes: m.justTypes, seeds: [seed], justBoost });
+      JSON.parse(session.run(JSON.stringify({ ...req, performers: perf, skillOrder: [0, 1, 2, 3, 4] }))).ranges.forEach((r, i) => (sim[i] += (r[field[goal]] || 0) / seeds.length));
+    }
+    const simMax = Math.max(...est.ranges.map((x, i) => (x == null ? 0 : sim[i])));
+    const err = est.max / simMax - 1;
+    console.log(`  ${goal}${goal === "just" ? ` ${justRate * 100}%` : ""} ${sid}: estimate ${est.max.toFixed(0)}, replay ${simMax.toFixed(0)} (${(err * 100).toFixed(1)}%)`);
+    assert.ok(Math.abs(err) < 0.08, `${goal}: estimate within 8% of the replay`);
+  }
+  console.log("trial estimates vs replay: ok");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
