@@ -2165,7 +2165,7 @@
 
     el.innerHTML = `
       <div class="panel">
-        <h2>試煉輔助</h2>
+        <h2>試煉輔助（Beta）</h2>
         <div class="row">
           <div class="field"><span>試煉目標</span>
             <div class="chips">${TRIAL_GOALS.map((g) => `<label><input type="radio" name="trialGoal" value="${g.key}" ${g.key === res.goal ? "checked" : ""}>${g.label}</label>`).join("")}</div>
