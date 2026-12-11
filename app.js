@@ -119,10 +119,37 @@
   }
   const saveSettings = () => Data.safeSet(pkey(profiles.active, "settings"), JSON.stringify(state.settings));
   const rosterKey = () => pkey(profiles.active, "roster");
+
+  function rosterLevel(value, fallback = 1) {
+    const level = typeof value === "number" || typeof value === "string" ? Number(value) : 0;
+    return Number.isSafeInteger(level) && level > 0 ? level : fallback;
+  }
+
+  function rosterLevelsById(levels) {
+    const result = {};
+    if (!levels || typeof levels !== "object") return result;
+    for (const [key, value] of Object.entries(levels)) {
+      const id = rosterLevel(key, 0);
+      const level = rosterLevel(value, 0);
+      if (id && level) result[id] = level;
+    }
+    return result;
+  }
+
+  function rosterPlayer(player) {
+    return {
+      ...player,
+      vipRank: Math.min(30, rosterLevel(player?.vipRank)),
+      characterRanks: rosterLevelsById(player?.characterRanks),
+      bandItems: rosterLevelsById(player?.bandItems),
+      eventParameters: Boolean(player?.eventParameters),
+    };
+  }
+
   function loadRoster() {
     const r = loadJson(rosterKey(), null);
-    state.roster = r && r.members ? r : { members: {}, snaps: {}, player: { vipRank: 1, characterRanks: {}, eventParameters: false } };
-    state.roster.player = { vipRank: 1, characterRanks: {}, eventParameters: false, ...(state.roster.player || {}) };
+    state.roster = r && r.members ? r : { members: {}, snaps: {} };
+    state.roster.player = rosterPlayer(state.roster.player);
   }
   // The roster lives only in this browser, so changes not yet exported are tracked (ISO time of the first one, per
   // profile) to remind the user to back up.
@@ -1802,7 +1829,7 @@
           <div class="badges">${b.point ? `<span class="badge point">♪ +${pct(b.point)}</span>` : ""}${b.item ? `<span class="badge item">道具 +${pct(b.item)}</span>` : ""}</div></div>
         <div class="info"><div class="nm">${typeDot(c._cardType)} ${esc(cardName(c))}</div><div class="st">${rarityName(c._rarity)} ${esc(memberTitle(c))}</div></div>
         ${own ? `<div class="ctl">
-          <span>等級</span><div class="lv"><input type="number" class="c-level" min="1" max="${lim.limit(awake)}" value="${own.level}">
+          <span>等級</span><div class="lv"><input type="number" class="c-level" min="1" max="${lim.limit(awake)}" value="${rosterLevel(own.level)}">
             <button class="small ghost c-max" title="等級拉到目前特訓上限">Max</button></div>
           <span>特訓</span><select class="c-awake">${range(1, lim.maxAwake).map((a) => `<option ${a === awake ? "selected" : ""}>${a}</option>`).join("")}</select>
           <span>覺醒</span><select class="c-rank">${range(1, 5).map((r) => `<option value="${r}" ${r === (own.rank || 1) ? "selected" : ""}>${r}</option>`).join("")}</select>
@@ -1882,7 +1909,7 @@
           <div class="badges">${b.item ? `<span class="badge item">道具 +${pct(b.item)}</span>` : ""}${b.point ? `<span class="badge point">♪ +${pct(b.point)}</span>` : ""}</div></div>
         <div class="info"><div class="nm">${typeDot(sc._cardType)} ${esc(cardName(sc))}</div><div class="st">${rarityName(sc._rarity)} ${esc(snapTitle(sc))}</div></div>
         ${own ? `<div class="ctl">
-          <span>等級</span><div class="lv"><input type="number" class="c-level" min="1" max="${Engine.snapLimit(m, sc, rank)}" value="${own.level}">
+          <span>等級</span><div class="lv"><input type="number" class="c-level" min="1" max="${Engine.snapLimit(m, sc, rank)}" value="${rosterLevel(own.level)}">
             <button class="small ghost c-max" title="等級拉到目前開放上限">Max</button></div>
           <span>開放上限</span><select class="c-rank">${range(1, 5).map((r) => `<option value="${r}" ${r === rank ? "selected" : ""}>${r}</option>`).join("")}</select>
         </div>` : ""}
@@ -2552,7 +2579,7 @@
     const own = e.kind === "member" ? state.roster.members[e.id] : state.roster.snaps[e.id];
     const t = importTarget(e);
     if (!own) return `<span class="good">新增${t.level !== e.level ? ` Lv ${t.level}` : ""}</span>`;
-    if (t && own.level !== t.level) return `<span class="warn">Lv ${own.level} → ${t.level}</span>`;
+    if (t && own.level !== t.level) return `<span class="warn">Lv ${rosterLevel(own.level)} → ${t.level}</span>`;
     return '<span class="muted">已登錄</span>';
   }
 
@@ -2749,7 +2776,7 @@
       <div class="panel">
         <h2>綜合力</h2>
         <div class="row">
-          <label class="field"><span>T.G.W CARD 等級</span><input type="number" id="vip" min="1" max="30" value="${p.vipRank || 1}"></label>
+          <label class="field"><span>T.G.W CARD 等級</span><input type="number" id="vip" min="1" max="30"></label>
           <label><input type="checkbox" id="eventParam" ${p.eventParameters ? "checked" : ""}> 一般 Live 也計入活動「數值」加成</label>
         </div>
         <p class="note">角色等級、強化樂團和 T.G.W CARD 等級都填好時，模型與遊戲顯示的綜合力完全一致（378,423、597,619 實測）；對不上時請先檢查這三項有沒有更新。
@@ -2763,7 +2790,7 @@
             const list = chars.filter((c) => c._bandID === b._id);
             if (!list.length) return "";
             return `<h3>${esc(T(b._nameTextID))}</h3><div class="char-ranks five">${list
-              .map((c) => `<label>${esc(T(c._nameTextID))}<input type="number" min="1" max="50" data-char="${c._id}" value="${(p.characterRanks || {})[c._id] || ""}" placeholder="1"></label>`)
+              .map((c) => `<label>${esc(T(c._nameTextID))}<input type="number" min="1" max="50" data-char="${c._id}" placeholder="1"></label>`)
               .join("")}</div>`;
           })
           .join("")}
@@ -2775,7 +2802,7 @@
             const items = m.t.MasterBandItem.filter((it) => it._bandId === b._id).sort((x, y) => x._displayOrder - y._displayOrder);
             if (!items.length) return "";
             return `<h3>${esc(T(b._nameTextID))}</h3><div class="char-ranks">${items
-              .map((it) => `<label>${esc(T(it._nameTextId))}<input type="number" min="0" max="50" data-band-item="${it._id}" value="${(p.bandItems || {})[it._id] || ""}" placeholder="0"></label>`)
+              .map((it) => `<label>${esc(T(it._nameTextId))}<input type="number" min="0" max="50" data-band-item="${it._id}" placeholder="0"></label>`)
               .join("")}</div>`;
           })
           .join("")}
@@ -2829,23 +2856,36 @@
     };
     $("#addProfile").onclick = () => newProfile(false);
     $("#copyProfile").onclick = () => newProfile(true);
-    $("#vip").onchange = (e) => ((p.vipRank = clamp(Number(e.target.value), 1, 30)), saveRoster());
+    const vip = $("#vip");
+    vip.value = p.vipRank;
+    vip.onchange = () => {
+      p.vipRank = Math.min(30, rosterLevel(vip.value));
+      vip.value = p.vipRank;
+      saveRoster();
+    };
     $("#eventParam").onchange = (e) => ((p.eventParameters = e.target.checked), saveRoster());
-    el.querySelectorAll("[data-char]").forEach((inp) => (inp.onchange = () => {
-      const v = Number(inp.value);
-      p.characterRanks = p.characterRanks || {};
-      if (v > 0) p.characterRanks[inp.dataset.char] = v;
-      else delete p.characterRanks[inp.dataset.char];
-      saveRoster();
-    }));
-    el.querySelectorAll("[data-band-item]").forEach((inp) => (inp.onchange = () => {
-      const v = clamp(Math.floor(Number(inp.value) || 0), 0, 50);
-      p.bandItems = p.bandItems || {};
-      if (v > 0) p.bandItems[inp.dataset.bandItem] = v;
-      else delete p.bandItems[inp.dataset.bandItem];
-      inp.value = v || "";
-      saveRoster();
-    }));
+    el.querySelectorAll("[data-char]").forEach((inp) => {
+      const id = inp.dataset.char;
+      inp.value = p.characterRanks[id] || "";
+      inp.onchange = () => {
+        const v = rosterLevel(inp.value, 0);
+        if (v) p.characterRanks[id] = v;
+        else delete p.characterRanks[id];
+        inp.value = v || "";
+        saveRoster();
+      };
+    });
+    el.querySelectorAll("[data-band-item]").forEach((inp) => {
+      const id = inp.dataset.bandItem;
+      inp.value = p.bandItems[id] || "";
+      inp.onchange = () => {
+        const v = clamp(Math.floor(Number(inp.value) || 0), 0, 50);
+        if (v) p.bandItems[id] = v;
+        else delete p.bandItems[id];
+        inp.value = v || "";
+        saveRoster();
+      };
+    });
     if (local) $("#loadPreset").onclick = async () => {
       if (Object.keys(state.roster.members).length && !confirmReplace()) return;
       try {
@@ -2953,16 +2993,23 @@
   }
 
   function importRoster(json) {
-    const r = { members: {}, snaps: {}, player: { vipRank: 1, characterRanks: {}, eventParameters: false, ...(json.player || {}) } };
+    const r = { members: {}, snaps: {}, player: rosterPlayer(json.player) };
     for (const o of json.members || []) {
-      r.members[o.id] = {
-        level: o.level || 1, awake: o.awake || 1, rank: o.rank || 1,
-        ...(o.skillLevel > 1 ? { skillLevel: o.skillLevel } : {}),
-        ...(o.gekisouSkillLevel > 1 ? { gekisouSkillLevel: o.gekisouSkillLevel } : {}),
+      const id = rosterLevel(o.id, 0);
+      if (!id) continue;
+      const skillLevel = rosterLevel(o.skillLevel);
+      const gekisouSkillLevel = rosterLevel(o.gekisouSkillLevel);
+      r.members[id] = {
+        level: rosterLevel(o.level), awake: rosterLevel(o.awake), rank: rosterLevel(o.rank),
+        ...(skillLevel > 1 ? { skillLevel } : {}),
+        ...(gekisouSkillLevel > 1 ? { gekisouSkillLevel } : {}),
         ...(o.guess ? { guess: true } : {}),
       };
     }
-    for (const o of json.snaps || []) r.snaps[o.id] = { level: o.level || 1, rank: o.rank || 1, ...(o.guess ? { guess: true } : {}) };
+    for (const o of json.snaps || []) {
+      const id = rosterLevel(o.id, 0);
+      if (id) r.snaps[id] = { level: rosterLevel(o.level), rank: rosterLevel(o.rank), ...(o.guess ? { guess: true } : {}) };
+    }
     state.roster = r;
     saveRoster();
     renderAll();
