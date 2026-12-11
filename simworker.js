@@ -45,8 +45,9 @@ self.onmessage = async (e) => {
       const g = msg.gekisou;
       const key = sk + "|" + msg.scoreId + "|" + (g ? g.ranks.join(",") + ":" + g.justRate + (g.mean ? ":" + JSON.stringify(g.mean) : "") + (g.justBoost ? ":" + JSON.stringify(g.justBoost) : "") +
         (g.rankModel ? ":" + JSON.stringify([g.rankModel.players, g.rankModel.ranges]) : "") : "");
-      if (!runners.has(key)) runners.set(key, Simulate.chartRunner(s, msg.scoreId, g));
-      const run = runners.get(key);
+      const cachedRun = runners.get(key);
+      const run = typeof cachedRun === "function" ? cachedRun : Simulate.chartRunner(s, msg.scoreId, g);
+      if (run !== cachedRun) runners.set(key, run);
       if (msg.type === "rewardScores") {
         const out = Simulate.rewardScores(s, msg.scoreId, msg.power, msg.perf, g, msg.samples, run);
         self.postMessage({ type: "done", out });
