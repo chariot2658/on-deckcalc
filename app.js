@@ -106,7 +106,7 @@
     workerReady: null,
     lastResults: null,
     filters: { m: { band: "", rarity: "", owned: false, bonus: false, q: "" }, s: { band: "", rarity: "", owned: false, bonus: false, q: "" } },
-    trial: { goal: "just", ownedOnly: null, minLevel: 1, maxLevel: null, difficulties: ["easy", "normal", "hard", "expert"], bandId: "", missionId: 0, tryOnly: false, minNotes: 0, showAllCharts: false, scoreId: 0 },
+    trial: { goal: "just", ownedOnly: null, minLevel: 1, maxLevel: null, difficulties: ["easy", "normal", "hard", "expert"], bandId: "", missionId: 0, tryOnly: false, minNotes: 0, showAllCharts: false, scoreId: 0, mixTargets: { just: 0, combo: 0, luck: 0 } },
   };
 
   function loadJson(key, fallback) {
@@ -1956,6 +1956,7 @@
     { key: "just", label: "JUST 激奏", hint: "放 JUST 獲得量↑ 的成員（「每獲得 N 個 JUST」整段有效，最強），再配「JUST 判定範圍↑」「PERFECT 轉 JUST」激奏快照。JUST 數依你的 JUST 率估算。" },
     { key: "combo", label: "COMBO 激奏", hint: "放激奏 COMBO 獲得量↑ 的成員。GREAT、GOOD 不會斷激奏 COMBO，所以全 PERFECT 時快照加不了數量；快照只在 MISS（或 BAD）時保住激奏 COMBO（「MISS 不斷激奏 COMBO」「BAD 以下轉 GOOD」）。" },
     { key: "luck", label: "LUCK 激奏", hint: "「LUCKY RUSH 中選時 LUCK pt＋」和「抽選量條累積↑」的成員會互相放大，兩種都要放；快照的保底抽選和 NO LUCK 補量條效果小。" },
+    { key: "mixed", label: "JUST＋COMBO＋LUCK 一次過", hint: "選三段激奏剛好是 JUST、COMBO、LUCK 各一段的歌（混合型），一場同時累積三種激奏任務。隊伍以三種合計能過的關卡最多來配；設了目標時先求三種都達標。前期的低等關卡通常一場就能三種一起過。JUST、LUCK 的成員和快照照各自的效果算，激奏 COMBO 只看成員；用不到的快照格放「MISS 不斷激奏 COMBO」這類保住激奏 COMBO 的快照。" },
     { key: "life", label: "殘餘 LIFE", hint: "BAD 扣 50、MISS 扣 100 LIFE。帶「演出技能發動時回復 LIFE」的快照（配對成員發動演出技能時回復，整場 1 次；配同團成員回復量加倍，可回復到超過 1000），和 #75「BAD 以下轉 GOOD」（GOOD 不扣 LIFE）。成員本身的技能都不影響 LIFE。" },
     { key: "judge", label: "判定（GREAT／GOOD 以下）", hint: "帶「演出技能發動時 5 秒內 GREAT 轉 PERFECT」的快照：每位成員整場只發動 1 次演出技能，所以每張快照只救那 5 秒內的失誤；配同團成員時 GOOD 也會轉。「GOOD 以下」的關卡只有轉 GOOD 有用，一定要配同團。選判定音符少的歌。" },
     { key: "fc", label: "FULL COMBO／最大 COMBO", hint: "只有 #75「BAD 以下轉 GOOD」有用（GOOD 不斷 COMBO，配同團次數加倍）；GREAT 本來就不斷 COMBO，其他快照都不影響。最大 COMBO 數的關卡只要選音符夠多、打得穩的歌。" },
@@ -2008,7 +2009,7 @@
         <td><a href="#" data-jump="${card.kind}" data-id="${card.id}">${raw ? `${typeDot(raw._cardType)} ${esc(cardName(raw))}「${esc(sub)}」` : `#${card.id}`}</a></td>
         <td>${raw ? rarityName(raw._rarity) : ""}</td>
         <td>${own}</td>
-        ${gain ? `<td class="num">${card.score > 0 ? `+${fmt(Math.round(card.score))}` : "0"}</td>` : ""}
+        ${gain ? `<td class="num">${card.score > 0 ? `+${fmt(Math.round(card.score))}` : "0"}${card.gainGoal ? ` <span class="muted small">${esc(TRIAL_GEKISOU[card.gainGoal])}</span>` : ""}</td>` : ""}
         <td>${card.effects.map(esc).join("；")}</td>
       </tr>`;
     }).join("");
@@ -2048,7 +2049,8 @@
     const t = state.trial;
     const s = state.settings;
     const ev = currentEvent();
-    const gekisouGoal = t.goal === "just" || t.goal === "combo" || t.goal === "luck";
+    const mixed = t.goal === "mixed";
+    const gekisouGoal = t.goal === "just" || t.goal === "combo" || t.goal === "luck" || mixed;
     const missions = ev ? Engine.trialMissions(m, ev, t.goal) : [];
     const activeMission = missions.find((ms) => ms.id === t.missionId) || null;
     if (!activeMission && t.missionId) {
@@ -2075,6 +2077,8 @@
       notesJudgement: activeMission ? activeMission.notesJudgement : 0,
       count: activeMission ? activeMission.count : 0,
       perfectRate,
+      eventId: ev ? ev._id : 0,
+      targets: t.mixTargets,
     });
     const meta = TRIAL_GOALS.find((g) => g.key === res.goal) || TRIAL_GOALS[0];
     const bands = m.t.MasterBand.map((b) => `<option value="${b._id}" ${String(b._id) === String(t.bandId) ? "selected" : ""}>${esc(T(b._nameTextID))}</option>`).join("");
@@ -2101,12 +2105,35 @@
       for (const ms of missions) if (v >= ms.count && (!best || ms.level > best.level)) best = ms;
       return best;
     };
+    // JUST＋COMBO＋LUCK: per goal the levels (res.levels) a count clears, as shown (rounded).
+    const MIX_GOALS = ["just", "combo", "luck"];
+    const lvName = (x) => `${x.isEx ? "EX " : ""}Lv${x.level}`;
+    const mixReached = (g, v) => ((res.levels && res.levels[g]) || []).filter((x) => v >= x.count);
+    const mixCleared = (est) => MIX_GOALS.reduce((a, g) => a + mixReached(g, Math.round(est.byGoal[g].max)).length, 0);
+    const mixCell = (g, est) => {
+      const v = Math.round(est.byGoal[g].max);
+      const want = res.targets && res.targets[g];
+      const top = mixReached(g, v).pop();
+      return `<b>${fmt(v)}</b> ${want ? (v >= want ? `<span class="good">✓</span>` : `<span class="muted">✗</span>`) : `<span class="muted small">${top ? lvName(top) : "—"}</span>`}`;
+    };
+    const mixedRows = () => shownCharts.map((r, idx) => {
+      const isDeck = deck && r.scoreId === deck.scoreId;
+      return `<tr${isDeck ? ` style="background:var(--accent-soft)"` : ""}>
+      <td class="num">${idx + 1}</td>
+      <td><b>${esc(musicTitle(r.musicId))}</b> <span class="muted small">${esc(r.bandIds.map(bandName).filter(Boolean).join("・"))}</span></td>
+      <td>${DIFF_NAMES[r.difficulty]} Lv${r.level}</td>
+      ${MIX_GOALS.map((g) => `<td class="num">${r.estimate ? mixCell(g, r.estimate) : "—"}</td>`).join("")}
+      <td class="num">${r.estimate ? `${mixCleared(r.estimate)} 關` : "—"}</td>
+      <td class="num muted">${r.lengthSec != null ? mmss(r.lengthSec) : "—"}</td>
+      <td>${isDeck ? `<span class="small good">目前配隊</span>` : r.estimate ? `<button type="button" class="ghost small" data-trial-chart="${r.scoreId}">用這首配隊</button>` : ""}</td>
+    </tr>`;
+    }).join("");
     const col1 = gekisouGoal ? `預估單區最高${what}` : "判定音符數";
     const col2 = res.goal === "just" ? "單區最多 JUST 音符" : gekisouGoal ? "單區最多音符" : "總音符數";
     // GREAT以下 missions: the expected count at the 計算 tab's Perfect rate, less what the deck's snaps convert.
     const judgeEst = res.goal === "judge" && res.charts.some((c) => c.estimate != null);
     const judgeTarget = res.goal === "judge" && activeMission ? activeMission.count : 0;
-    const chartRows = shownCharts.map((r, idx) => {
+    const chartRows = mixed ? mixedRows() : shownCharts.map((r, idx) => {
       const isDeck = deck && r.scoreId === deck.scoreId;
       const judgeCount = judgeEst && r.estimate != null ? Math.round(r.estimate) : null;
       const ok = target && r.primary != null
@@ -2137,13 +2164,38 @@
         ? `<p class="note">已套用 <b>${esc(trialMissionLabel(activeMission))}</b>：已過濾判定音符數不足 ${t.minNotes} 的譜面。</p>`
         : perDiffBalanced
           ? `<p class="note">未指定關卡條件時，各難度顯示音符最少的前 4 首（從上方選「試煉關卡條件」可直接帶入該關卡限制）。</p>`
-          : gekisouGoal
-            ? `<p class="note">各譜面的數字是上方這組隊伍的估算（每首都用同一組；按「用這首配隊」改成以該譜面重新配隊）。${target ? `✓ 表示達到 ${fmt(target)}。` : ""}</p>`
-            : "";
+          : mixed
+            ? `<p class="note">只列三段激奏剛好是 JUST、COMBO、LUCK 各一段的譜面。各譜面的數字是上方這組隊伍在各自那一段的估算（每首都用同一組；按「用這首配隊」改成以該譜面重新配隊），${
+              MIX_GOALS.some((g) => res.targets && res.targets[g]) ? "✓ 表示達到設定的目標" : "旁邊是約可過到的關卡"
+            }；「可過關卡」是三種合計的關數。</p>`
+            : gekisouGoal
+              ? `<p class="note">各譜面的數字是上方這組隊伍的估算（每首都用同一組；按「用這首配隊」改成以該譜面重新配隊）。${target ? `✓ 表示達到 ${fmt(target)}。` : ""}</p>`
+              : "";
 
     let deckHead;
     let deckNote = "";
-    if (gekisouGoal) {
+    if (mixed) {
+      deckHead = `推薦配隊（成員核心 ${res.coreMemberCount}/5、快照核心 ${res.coreSnapCount}/5）`;
+      if (deck && deck.estimate) {
+        const parts = MIX_GOALS.map((g) => {
+          const e = deck.estimate.byGoal[g];
+          const v = Math.round(e.max);
+          const at = e.ranges.findIndex((x) => x != null) + 1;
+          const want = res.targets && res.targets[g];
+          const top = mixReached(g, v).pop();
+          const tail = want
+            ? (v >= want ? `，<span class="good">達到 ${fmt(want)}</span>` : `，<span class="warn">未達 ${fmt(want)}</span>`)
+            : top ? `，約可過 ${lvName(top)}` : "";
+          return `第 ${at} 區 ${TRIAL_GEKISOU[g]} <b>${fmt(v)}</b>${tail}`;
+        });
+        deckNote = `<p class="note">以 <b>${esc(musicTitle(deck.musicId))} ${DIFF_NAMES[deck.difficulty]} Lv${deck.level}</b> 配隊：預估${parts.join("；")}。三種合計約可過 <b>${mixCleared(deck.estimate)}</b> 關。</p>`;
+      } else if (!state.battle) {
+        deckNote = `<p class="note warn">music-data 未載入，無法估算激奏數量；成員依技能描述排列。</p>`;
+      }
+      if (res.levels && (!ev || res.levels.eventId !== ev._id)) {
+        deckNote += `<p class="note small muted">${res.levels.eventId ? "目前的活動沒有激奏試煉任務，關卡門檻沿用最近一次試煉活動的。" : "沒有試煉任務的資料，改以三種數量都高的隊伍排序。"}</p>`;
+      }
+    } else if (gekisouGoal) {
       deckHead = `推薦配隊（成員核心 ${res.coreMemberCount}/5、快照核心 ${res.coreSnapCount}/5）`;
       if (deck && deck.estimate) {
         const v = Math.round(deck.estimate.max);
@@ -2183,9 +2235,14 @@
       }
     }
     const gekisouNote = gekisouGoal
-      ? `<p class="note small">激奏任務只在多人的激奏演出（激奏舞台也算）中計算，看單一激奏區間的數量。估算假設全 PERFECT、LIFE 全滿${res.goal === "just" ? `，JUST 照你的 JUST 率 ${Math.round(justRate * 100)}% 打在可 JUST 的音符上（「JUST 判定範圍 UP」假設時機誤差呈常態分佈換算）` : ""}，音符在區間內平均分布，與逐格模擬約差 5% 內${res.goal === "luck" ? "（LUCK 還會隨抽選運氣上下浮動）" : ""}。公開房的歌是抽的，要打指定的歌請開私人房；激奏舞台當天規則會讓三段都變成同一種任務，但只能用該樂團的成員，這裡沒有算進去。</p>`
+      ? `<p class="note small">激奏任務只在多人的激奏演出（激奏舞台也算）中計算，看單一激奏區間的數量${mixed ? "；三段各是一種任務的歌，一場可以同時算 JUST、COMBO、LUCK 三種任務" : ""}。估算假設全 PERFECT、LIFE 全滿${res.goal === "just" || mixed ? `，JUST 照你的 JUST 率 ${Math.round(justRate * 100)}% 打在可 JUST 的音符上（「JUST 判定範圍 UP」假設時機誤差呈常態分佈換算）` : ""}，音符在區間內平均分布，與逐格模擬約差 5% 內${res.goal === "luck" || mixed ? "（LUCK 還會隨抽選運氣上下浮動）" : ""}。公開房的歌是抽的，要打指定的歌請開私人房；激奏舞台當天規則會讓三段都變成同一種任務，但只能用該樂團的成員，這裡沒有算進去。</p>`
       : "";
-    const justField = res.goal === "just"
+    const mixFields = mixed && res.levels
+      ? MIX_GOALS.map((g) => `<label class="field"><span>${TRIAL_GEKISOU[g]} 目標</span><select data-mix-target="${g}"><option value="0">不指定</option>${
+          (res.levels[g] || []).map((x) => `<option value="${x.level}" ${x.level === (t.mixTargets[g] || 0) ? "selected" : ""}>${lvName(x)}（${fmt(x.count)}）</option>`).join("")
+        }</select></label>`).join("")
+      : "";
+    const justField = res.goal === "just" || mixed
       ? `<label class="field"><span>你的 JUST 率（%，與計算頁共用）</span><input type="number" id="trialJustRate" min="0" max="100" step="1" value="${s.multiJustRate}" style="width:80px"></label>`
       : res.goal === "judge"
         ? `<label class="field"><span>你的 Perfect 率（%，與計算頁共用）</span><input type="number" id="trialPerfectRate" min="50" max="100" step="0.1" value="${s.perfectRate}" style="width:80px"></label>`
@@ -2200,6 +2257,7 @@
           </div>
           <div class="chips" style="margin-top:16px"><label><input type="checkbox" id="trialOwned" ${ownedOnly ? "checked" : ""}> 只看已持有</label></div>
           ${justField}
+          ${mixFields}
         </div>
         <p class="note" style="margin-top:8px">${esc(meta.hint)}</p>
         ${gekisouNote}
@@ -2232,7 +2290,9 @@
         ${noNotesWarn}
         ${res.charts.length
           ? `<div class="table-scroll"><table class="rules">
-              <thead><tr><th>#</th><th>歌曲</th><th>難度</th><th class="num">${col1}</th>${judgeEst ? `<th class="num" title="依「計算」分頁的 Perfect 率 ${+(perfectRate * 100).toFixed(1)}%，扣掉這組快照轉成 PERFECT 的數量">預估 GREAT 以下</th>` : ""}<th class="num">${col2}</th><th class="num">曲長</th>${gekisouGoal ? "<th></th>" : ""}</tr></thead>
+              <thead><tr><th>#</th><th>歌曲</th><th>難度</th>${mixed
+                ? `${MIX_GOALS.map((g) => `<th class="num">${TRIAL_GEKISOU[g]}</th>`).join("")}<th class="num">可過關卡</th>`
+                : `<th class="num">${col1}</th>${judgeEst ? `<th class="num" title="依「計算」分頁的 Perfect 率 ${+(perfectRate * 100).toFixed(1)}%，扣掉這組快照轉成 PERFECT 的數量">預估 GREAT 以下</th>` : ""}<th class="num">${col2}</th>`}<th class="num">曲長</th>${gekisouGoal ? "<th></th>" : ""}</tr></thead>
               <tbody>${chartRows}</tbody>
             </table></div>
             ${res.charts.length > shownCharts.length || t.showAllCharts ? `<p><button type="button" class="ghost small" id="trialMoreCharts">${t.showAllCharts ? `收合回精選推薦` : `顯示全部 ${res.charts.length} 個譜面`}</button></p>` : ""}`
@@ -2259,6 +2319,10 @@
       t.ownedOnly = e.target.checked;
       renderTrial();
     };
+    el.querySelectorAll("[data-mix-target]").forEach((sel) => (sel.onchange = (e) => {
+      t.mixTargets = { ...t.mixTargets, [sel.dataset.mixTarget]: Number(e.target.value) || 0 };
+      renderTrial();
+    }));
     const jr = $("#trialJustRate", el);
     if (jr) jr.onchange = (e) => {
       s.multiJustRate = clamp(Number(e.target.value), 0, 100);

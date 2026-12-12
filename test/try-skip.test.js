@@ -651,6 +651,80 @@ workerAutoSkip().catch((err) => {
   console.log("trial snap recommendations with a restricted roster: ok");
 }
 
+// 14b. JUST＋COMBO＋LUCK (goal "mixed"): charts with one range of each, one deck for the three, valued by the levels cleared.
+{
+  const chartNotes = E.chartNotesFromMusicData(md);
+  const lengths = E.chartLengthsFromMusicData(md);
+  const battle = E.battleFromMusicData(md);
+  const now = new Date("2026-12-09T15:00:00");
+  const goals = ["just", "combo", "luck"];
+  const levels = E.trialLevels(m, 8);
+  assert.strictEqual(levels.eventId, 8);
+  assert.deepStrictEqual(goals.map((g) => levels[g].length), [15, 15, 15]);
+  assert.deepStrictEqual(goals.map((g) => levels[g][14].count), [350, 650, 1250]);
+  assert.strictEqual(E.trialLevels(m, 1).eventId, 8, "an event without Gekisou missions takes the latest that has them");
+  // The levels cleared (counts rounded as shown), plus the way to the next; targets met come first.
+  assert.strictEqual(E.trialMixValue({ just: 65, combo: 140, luck: 200 }, levels, {}), 24);
+  assert.ok(Math.abs(E.trialMixValue({ just: 80, combo: 0, luck: 0 }, levels, {}) - 8.5) < 1e-9);
+  assert.strictEqual(E.trialMixValue({ just: 64.6, combo: 0, luck: 0 }, levels, {}) >= 8, true, "64.6 shows as 65: Lv8");
+  const t8 = { just: 65, combo: 140, luck: 200 };
+  assert.ok(E.trialMixValue(t8, levels, t8) > E.trialMixValue({ just: 350, combo: 650, luck: 199 }, levels, t8), "all three targets before more levels");
+
+  const base = { master: m, goal: "mixed", ownedOnly: true, members: roster.members, snaps: roster.snaps, battle, chartNotes, lengths, justRate: 0.05, eventId: 8, now };
+  const res = E.trialHelper(base);
+  assert.strictEqual(res.goal, "mixed");
+  assert.ok(res.charts.filter((c) => c.estimate).length > 20, "mixed charts listed with estimates");
+  for (const c of res.charts) {
+    const ms = (battle.byScore.get(c.scoreId) || {}).missions;
+    if (ms) assert.deepStrictEqual([1, 2, 3].map((t) => ms.includes(t)), [true, true, true], `${c.scoreId} plays a COMBO, a LUCK and a JUST range`);
+  }
+  assert.strictEqual(res.slots.length, 5);
+  assert.ok(res.coreMemberCount >= 3, "members from more than one goal");
+  const sid = res.deckChart.scoreId;
+  const ownM = new Map(roster.members.map((x) => [x.id, x]));
+  const ownS = new Map(roster.snaps.map((x) => [x.id, x]));
+  const members = res.slots.map((sl) => ({ ...ownM.get(sl.member.id) }));
+  const snaps = res.slots.map((sl) => (sl.snap ? { ...ownS.get(sl.snap.id) } : null));
+  const valueOf = (mem, sn, targets) => {
+    const counts = {};
+    for (const g of goals) counts[g] = E.trialEstimate(m, g, battle, sid, mem, sn, 0.05).max;
+    return { counts, value: E.trialMixValue(counts, levels, targets || {}) };
+  };
+  const v = valueOf(members, snaps);
+  for (const g of goals) assert.ok(Math.abs(v.counts[g] - res.deckChart.estimate.byGoal[g].max) < 1e-6, `${g}: trialEstimate = the mixed deck's estimate`);
+  assert.ok(Math.abs(v.value - res.deckChart.estimate.value) < 1e-9);
+  // No owned snap in place of one of the deck's (or none) does better: once a goal is past its last level, the swaps
+  // take snaps of another goal.
+  for (let i = 0; i < 5; i++) {
+    for (const s of [null, ...roster.snaps]) {
+      if (s && snaps.some((x) => x && x.id === s.id)) continue;
+      const sn = snaps.slice();
+      sn[i] = s && { ...s };
+      assert.ok(valueOf(members, sn).value <= v.value + 1e-9, `snap ${s ? s.id : "none"} in slot ${i} does not beat the mixed deck`);
+    }
+  }
+  // Each goal's own deck on the same chart clears fewer levels of the three.
+  for (const g of goals) {
+    const single = E.trialHelper({ ...base, goal: g, scoreId: sid });
+    assert.strictEqual(single.deckChart.scoreId, sid);
+    const mem = single.slots.map((sl) => ({ ...ownM.get(sl.member.id) }));
+    const sn = single.slots.map((sl) => (sl.snap ? { ...ownS.get(sl.snap.id) } : null));
+    const sv = valueOf(mem, sn);
+    console.log(`  ${g} deck on ${sid}: ${goals.map((h) => Math.round(sv.counts[h])).join("/")} (${sv.value.toFixed(2)}); mixed ${goals.map((h) => Math.round(v.counts[h])).join("/")} (${v.value.toFixed(2)})`);
+    assert.ok(sv.value < v.value, `the mixed deck beats the ${g} deck on its chart`);
+  }
+  // Targets (levels per goal) resolve to counts, and the deck meets more of them than the deck without them.
+  const tgt = E.trialHelper({ ...base, targets: { just: 8, combo: 8, luck: 8 } });
+  assert.deepStrictEqual(tgt.targets, t8);
+  const plainCounts = {};
+  for (const g of goals) plainCounts[g] = res.deckChart.estimate.byGoal[g].max;
+  assert.ok(tgt.deckChart.estimate.value >= E.trialMixValue(plainCounts, levels, t8), "targets come first");
+  const all = E.trialHelper({ ...base, ownedOnly: false });
+  assert.strictEqual(all.coreMemberCount, 5);
+  assert.ok(all.deckChart.estimate.value > v.value, "every card clears more levels than the preset roster");
+  console.log("trialHelper JUST＋COMBO＋LUCK (levels, targets, local optimum, beats each goal's deck): ok");
+}
+
 // 15. Trial estimates vs the replay: the deck the helper builds for the preset roster, on its chart, per range.
 (async () => {
   const loadReplay = require("./replay.js");
@@ -689,6 +763,35 @@ workerAutoSkip().catch((err) => {
     const err = est.max / simMax - 1;
     console.log(`  ${goal}${goal === "just" ? ` ${justRate * 100}%` : ""} ${sid}: estimate ${est.max.toFixed(0)}, replay ${simMax.toFixed(0)} (${(err * 100).toFixed(1)}%)`);
     assert.ok(Math.abs(err) < 0.08, `${goal}: estimate within 8% of the replay`);
+  }
+  // The JUST＋COMBO＋LUCK deck: one run plays its three ranges.
+  for (const justRate of [0.05, 0.3]) {
+    const res = E.trialHelper({ master: m, goal: "mixed", ownedOnly: true, members: roster.members, snaps: roster.snaps, battle, chartNotes, lengths, justRate, eventId: 8, now: new Date("2026-12-09T15:00:00") });
+    const sid = res.deckChart.scoreId;
+    const members = res.slots.map((sl) => ({ ...ownM.get(sl.member.id) }));
+    const snaps = res.slots.map((sl) => (sl.snap ? { ...ownS.get(sl.snap.id) } : null));
+    const mv = members.map((o) => E.memberView(m, o, {}));
+    const sv = snaps.map((o) => (o ? E.snapView(m, o) : null));
+    const justBoost = E.justTimeline(E.deckJustProfile(m, mv, sv), justRate);
+    const b = battle.byScore.get(sid);
+    // A seed's LUCK pt here vary by ±50 (about 40%): 32 seeds left the mean ±7% (2026-12-12), 128 about ±3.5%.
+    const seeds = S.luckSeeds(b.replaySeeds || [], 128);
+    const tpl = JSON.parse(session.template(sid, 600000, 60));
+    const perf = S.performers(m, members, snaps);
+    const sim = { just: [0, 0, 0], combo: [0, 0, 0], luck: [0, 0, 0] };
+    for (const seed of seeds) {
+      const req = S.gekisouRequest(session, tpl, sid, { ranks: [3, 3, 3], justRate, justTypes: m.justTypes, seeds: [seed], justBoost });
+      JSON.parse(session.run(JSON.stringify({ ...req, performers: perf, skillOrder: [0, 1, 2, 3, 4] }))).ranges.forEach((r, i) => {
+        for (const g of Object.keys(sim)) sim[g][i] += (r[field[g]] || 0) / seeds.length;
+      });
+    }
+    for (const g of Object.keys(sim)) {
+      const e = res.deckChart.estimate.byGoal[g];
+      const i = e.ranges.findIndex((x) => x != null);
+      const err = e.max / sim[g][i] - 1;
+      console.log(`  mixed ${justRate * 100}% ${sid} ${g} (range ${i + 1}): estimate ${e.max.toFixed(0)}, replay ${sim[g][i].toFixed(0)} (${(err * 100).toFixed(1)}%)`);
+      assert.ok(Math.abs(err) < 0.08, `mixed ${g}: estimate within 8% of the replay`);
+    }
   }
   console.log("trial estimates vs replay: ok");
 })().catch((e) => {

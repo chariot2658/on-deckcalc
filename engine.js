@@ -6583,7 +6583,8 @@
   function trialSnapFx(m, goal, snap, mem) {
     if (!mem || !mem.view.gekisouSkillId || !snap.gk) return [];
     const cache = snap.fxCache || (snap.fxCache = new Map());
-    if (cache.has(mem.id)) return cache.get(mem.id);
+    const ck = goal + ":" + mem.id;
+    if (cache.has(ck)) return cache.get(ck);
     const out = [];
     for (const [id, level] of snap.gk) {
       for (const r of m.gekisouSupportSkillEffects.get(id + ":" + level) || []) {
@@ -6593,7 +6594,7 @@
       }
     }
     out.key = fxKey(out);
-    cache.set(mem.id, out);
+    cache.set(ck, out);
     return out;
   }
 
@@ -6712,7 +6713,7 @@
     const fx = [];
     for (const sl of slots) {
       if (!sl.member) continue;
-      fx.push(...sl.member.fx);
+      fx.push(...(sl.member.fxBy ? sl.member.fxBy[goal] || [] : sl.member.fx));
       if (sl.snap) fx.push(...trialSnapFx(m, goal, sl.snap, sl.member));
     }
     return fx;
@@ -6738,7 +6739,15 @@
    * snaps one at a time while the whole deck's count rises (non-additive: windows widen together, minimums do not stack).
    */
   function trialBuildDeck(m, goal, ranges, pool, snapPool, justRate) {
-    const count = (slots) => trialDeckCount(m, goal, ranges, slots, justRate).max;
+    return trialBuildDeckBy((slots) => trialDeckCount(m, goal, ranges, slots, justRate).max, (sn, mem) => trialSnapFx(m, goal, sn, mem), pool, snapPool);
+  }
+
+  /**
+   * trialBuildDeck for a deck value `count(slots)`; `snapFx(snap, member)` is what a snap does beside a member, and the
+   * swaps also try `swapSnaps` (default: none beyond `snapPool`).
+   */
+  function trialBuildDeckBy(count, snapFx, pool, snapPool, swapSnaps) {
+    const swapPool = swapSnaps ? [...snapPool, ...swapSnaps.filter((s) => !snapPool.includes(s))] : snapPool;
     const size = Math.min(5, pool.length);
     const sets = [];
     const pick = [];
@@ -6769,7 +6778,7 @@
       const gainCache = new Map();
       const gain = snapPool.map((sn) =>
         mems.map((mem, i) => {
-          const fx = trialSnapFx(m, goal, sn, mem);
+          const fx = snapFx(sn, mem);
           if (!fx.length) return 0;
           const key = sn.id + "|" + fx.key;
           if (!gainCache.has(key)) {
@@ -6804,7 +6813,7 @@
         let improved = false;
         for (let i = 0; i < d.slots.length; i++) {
           const used = new Set(d.slots.map((sl) => sl.snap && sl.snap.id));
-          for (const sn of [null, ...snapPool]) {
+          for (const sn of [null, ...swapPool]) {
             if (sn && used.has(sn.id)) continue;
             const trial = d.slots.map((sl, k) => (k === i ? { member: sl.member, snap: sn } : sl));
             const v = count(trial);
@@ -7348,19 +7357,13 @@
    * "judge" (`notesJudgement` 3: GOOD以下, else GREAT以下) | "fc". `scoreId` asks for the deck of that chart (else the
    * chart with the highest estimate).
    */
-  function trialHelper(opts) {
-    const m = opts.master;
-    const goal = TRIAL_SKILL_TYPES[opts.goal] ? opts.goal : "just";
-    const spec = TRIAL_SKILL_TYPES[goal];
-    const estimated = !!TRIAL_MISSION[goal];
-    const ownedOnly = !!opts.ownedOnly;
+  /**
+   * The charts the trial helper's filters allow (opts: musicIds, else the songs out by `now`; bandId, difficulties,
+   * minLevel, maxLevel, minNotes), each {mu, sid, diff, level, missions (the Gekisou range types), judgedNotes,
+   * totalNotes, lengthSec}.
+   */
+  function trialChartBase(m, opts) {
     const now = opts.now || new Date();
-    const justRate = opts.justRate == null ? 0.05 : Math.min(1, Math.max(0, opts.justRate));
-    const ownedM = new Map((opts.members || []).map((x) => [x.id, x]));
-    const ownedS = new Map((opts.snaps || []).map((x) => [x.id, x]));
-    const snapSources = typeof spec.snaps === "function" ? spec.snaps({ ...opts, master: m }) : spec.snaps;
-
-    // Charts first: the estimates need them.
     const minLv = opts.minLevel || 0;
     const maxLv = opts.maxLevel || 0;
     const minNotes = opts.minNotes || 0;
@@ -7370,8 +7373,7 @@
     const battle = opts.battle;
     const chartNotes = opts.chartNotes;
     const lengths = opts.lengths;
-    const chartsOut = [];
-    const missionNeed = TRIAL_MISSION[goal] || 0;
+    const out = [];
     for (const mu of m.musics.values()) {
       if (allowedMusics && !allowedMusics.has(mu._id)) continue;
       if (!allowedMusics && mu._startAt && parseTime(mu._startAt) > now) continue;
@@ -7389,68 +7391,111 @@
         const judgedNotes = (n && n.judged) || sc._fullComboCount || null;
         if (minNotes && (judgedNotes == null || judgedNotes < minNotes)) continue;
         const b = battle && battle.byScore && battle.byScore.get(sid);
-        const ms = (b && b.missions) || baseMissions;
-        const sections = missionNeed ? ms.filter((x) => x === missionNeed).length : 0;
-        if (missionNeed && !sections) continue;
-        let rangeMax = null;
-        let rangeTotal = null;
-        const ranges = estimated ? trialRanges(battle, sid, goal) : null;
-        if (ranges) {
-          const counts = ranges.map((r) => (goal === "just" ? r.nj : r.n));
-          rangeTotal = counts.reduce((a, x) => a + x, 0);
-          rangeMax = Math.max(...counts);
-        }
-        chartsOut.push({
-          scoreId: sid, musicId: mu._id, bandIds: mu._bandIDs || [], difficulty: diff, level: lv, sections,
-          primary: estimated ? null : judgedNotes, rangeMax, rangeTotal, judgedNotes,
+        out.push({
+          mu, sid, diff, level: lv, missions: (b && b.missions) || baseMissions, judgedNotes,
           totalNotes: (n && n.total) || sc._fullComboCount || null, lengthSec: (lengths && lengths.get(sid)) || null,
-          ranges, estimate: null,
         });
       }
+    }
+    return out;
+  }
+
+  /**
+   * Member cards with a Gekisou skill row `pred` accepts, as trial candidates: `fxBy` per goal of `goals` the effects
+   * the estimates read (`fx`: the first goal's), `gainGoal` the first goal one of its rows counts for.
+   */
+  function trialMemberCands(m, pred, goals, ownedM, ownedOnly) {
+    const out = [];
+    for (const c of m.memberCards.values()) {
+      const own = ownedM.get(c._id);
+      if (ownedOnly && !own) continue;
+      const maxLv2 = m.gekisouSkillMaxLevel.get(c._gekisouSkillID) || 1;
+      const lv = own ? Math.min(maxLv2, Math.max(1, Math.floor(Number(own.gekisouSkillLevel) || 1))) : maxLv2;
+      const all = m.gekisouSkillEffects.get(c._gekisouSkillID + ":" + lv) || [];
+      const rows = all.filter(pred);
+      if (!rows.length) continue;
+      const byType = new Map();
+      for (const r of rows) {
+        if (!byType.has(r._skillEffectType)) byType.set(r._skillEffectType, []);
+        byType.get(r._skillEffectType).push(r);
+      }
+      const descs = [];
+      let score = 0;
+      for (const [type, list] of byType) {
+        const sorted = list.slice().sort((a, b) => trialRowMetric(m, type, b) - trialRowMetric(m, type, a));
+        const best = sorted[0];
+        const low = sorted[sorted.length - 1];
+        const [desc, s] = formatTrialRow(m, type, best, null, false, low !== best ? low._effectValue : null);
+        if (desc) descs.push(desc);
+        score += s;
+      }
+      if (!descs.length) continue;
+      const view = trialView(m, c, lv);
+      const fxBy = {};
+      for (const g of goals) {
+        fxBy[g] = [];
+        for (const r of all) {
+          if (!TRIAL_FX[g] || !TRIAL_FX[g].has(r._skillEffectType)) continue;
+          const e = trialFx(m, r, view);
+          if (e) fxBy[g].push(e);
+        }
+      }
+      // A LIFE condition (2001): the skill is stronger (or more likely) while LIFE stays high.
+      const lifeCond = all.some((r) => rowConditions(m, r).some((x) => x._conditionType === 2001));
+      out.push({
+        kind: "member", id: c._id, characterId: c._characterID, bandId: view.bandId, rarity: c._rarity, cardType: c._cardType,
+        assetId: c._assetID, owned: !!own, level: own ? own.level : null, skillLevel: lv, maxSkillLevel: maxLv2,
+        effects: descs, score, view, fx: fxBy[goals[0]], fxBy, lifeCond,
+        gainGoal: goals.find((g) => TRIAL_SKILL_TYPES[g].member && rows.some(TRIAL_SKILL_TYPES[g].member)) || goals[0],
+      });
+    }
+    return out;
+  }
+
+  // Plain output: no views, effects or caches.
+  function trialPlain(c) {
+    if (!c) return c;
+    const { view, fx, fxBy, fxCache, mixCache, gk, rows, ...rest } = c;
+    return rest;
+  }
+
+  function trialHelper(opts) {
+    if (opts.goal === "mixed") return trialMixHelper(opts);
+    const m = opts.master;
+    const goal = TRIAL_SKILL_TYPES[opts.goal] ? opts.goal : "just";
+    const spec = TRIAL_SKILL_TYPES[goal];
+    const estimated = !!TRIAL_MISSION[goal];
+    const ownedOnly = !!opts.ownedOnly;
+    const justRate = opts.justRate == null ? 0.05 : Math.min(1, Math.max(0, opts.justRate));
+    const ownedM = new Map((opts.members || []).map((x) => [x.id, x]));
+    const ownedS = new Map((opts.snaps || []).map((x) => [x.id, x]));
+    const snapSources = typeof spec.snaps === "function" ? spec.snaps({ ...opts, master: m }) : spec.snaps;
+
+    // Charts first: the estimates need them.
+    const battle = opts.battle;
+    const chartsOut = [];
+    const missionNeed = TRIAL_MISSION[goal] || 0;
+    for (const x of trialChartBase(m, opts)) {
+      const sections = missionNeed ? x.missions.filter((t) => t === missionNeed).length : 0;
+      if (missionNeed && !sections) continue;
+      let rangeMax = null;
+      let rangeTotal = null;
+      const ranges = estimated ? trialRanges(battle, x.sid, goal) : null;
+      if (ranges) {
+        const counts = ranges.map((r) => (goal === "just" ? r.nj : r.n));
+        rangeTotal = counts.reduce((a, c) => a + c, 0);
+        rangeMax = Math.max(...counts);
+      }
+      chartsOut.push({
+        scoreId: x.sid, musicId: x.mu._id, bandIds: x.mu._bandIDs || [], difficulty: x.diff, level: x.level, sections,
+        primary: estimated ? null : x.judgedNotes, rangeMax, rangeTotal, judgedNotes: x.judgedNotes,
+        totalNotes: x.totalNotes, lengthSec: x.lengthSec, ranges, estimate: null,
+      });
     }
 
     // Member cards with an effect the goal counts.
-    const allMembers = [];
-    if (spec.member) {
-      for (const c of m.memberCards.values()) {
-        const own = ownedM.get(c._id);
-        if (ownedOnly && !own) continue;
-        const maxLv2 = m.gekisouSkillMaxLevel.get(c._gekisouSkillID) || 1;
-        const lv = own ? Math.min(maxLv2, Math.max(1, Math.floor(Number(own.gekisouSkillLevel) || 1))) : maxLv2;
-        const rows = (m.gekisouSkillEffects.get(c._gekisouSkillID + ":" + lv) || []).filter(spec.member);
-        if (!rows.length) continue;
-        const byType = new Map();
-        for (const r of rows) {
-          if (!byType.has(r._skillEffectType)) byType.set(r._skillEffectType, []);
-          byType.get(r._skillEffectType).push(r);
-        }
-        const descs = [];
-        let score = 0;
-        for (const [type, list] of byType) {
-          const sorted = list.slice().sort((a, b) => trialRowMetric(m, type, b) - trialRowMetric(m, type, a));
-          const best = sorted[0];
-          const low = sorted[sorted.length - 1];
-          const [desc, s] = formatTrialRow(m, type, best, null, false, low !== best ? low._effectValue : null);
-          if (desc) descs.push(desc);
-          score += s;
-        }
-        if (!descs.length) continue;
-        const view = trialView(m, c, lv);
-        const fx = [];
-        for (const r of m.gekisouSkillEffects.get(c._gekisouSkillID + ":" + lv) || []) {
-          if (!TRIAL_FX[goal] || !TRIAL_FX[goal].has(r._skillEffectType)) continue;
-          const e = trialFx(m, r, view);
-          if (e) fx.push(e);
-        }
-        // A LIFE condition (2001): the skill is stronger (or more likely) while LIFE stays high.
-        const lifeCond = (m.gekisouSkillEffects.get(c._gekisouSkillID + ":" + lv) || []).some((r) => rowConditions(m, r).some((x) => x._conditionType === 2001));
-        allMembers.push({
-          kind: "member", id: c._id, characterId: c._characterID, bandId: view.bandId, rarity: c._rarity, cardType: c._cardType,
-          assetId: c._assetID, owned: !!own, level: own ? own.level : null, skillLevel: lv, maxSkillLevel: maxLv2,
-          effects: descs, score, view, fx, lifeCond,
-        });
-      }
-    }
+    const allMembers = spec.member ? trialMemberCands(m, spec.member, [goal], ownedM, ownedOnly) : [];
+    for (const c of allMembers) delete c.gainGoal;
     const allSnaps = collectMatchingSnaps(m, ownedS, ownedOnly, snapSources, null);
     const fallbackSnaps = (skip) => collectMatchingSnaps(m, ownedS, ownedOnly, spec.fallback, skip).map((s) => ({ ...s, filler: true, fillerLabel: "保持 LIFE" }));
     let snapSummary = null;
@@ -7637,12 +7682,7 @@
       const bt = b.totalNotes != null ? b.totalNotes : 1e9;
       return at - bt || a.level - b.level || a.musicId - b.musicId;
     });
-    // Plain output: no views, effects or caches.
-    const plain = (c) => {
-      if (!c) return c;
-      const { view, fx, fxCache, gk, rows, ...rest } = c;
-      return rest;
-    };
+    const plain = trialPlain;
     for (const c of chartsOut) delete c.ranges;
     const outSlots = slots.map((sl) => ({ member: plain(sl.member), snap: plain(sl.snap), bandMatched: !!sl.bandMatched }));
     return {
@@ -7657,6 +7697,258 @@
       coreSnapCount,
       deckChart: deckChart ? { scoreId: deckChart.scoreId, musicId: deckChart.musicId, difficulty: deckChart.difficulty, level: deckChart.level, estimate: deckChart.estimate } : null,
       snapSummary,
+      charts: chartsOut,
+    };
+  }
+
+  // The Gekisou goals a mixed chart counts in one live: its JUST, COMBO and LUCK ranges.
+  const TRIAL_GEKISOU_GOALS = ["just", "combo", "luck"];
+
+  /**
+   * Per Gekisou goal the mission levels ([{level, isEx, count}], by count) of event `eventId`, else of the latest event
+   * that has them (`eventId` in the result: the event read, 0 for none).
+   */
+  function trialLevels(m, eventId) {
+    const rows = (m.t.MasterTryMission || []).filter((r) => r._tryType >= 6 && r._tryType <= 8);
+    let id = rows.some((r) => r._eventId === eventId) ? eventId : 0;
+    if (!id) for (const r of rows) if (r._eventId > id) id = r._eventId;
+    const out = { eventId: id };
+    for (const g of TRIAL_GEKISOU_GOALS) {
+      out[g] = id ? trialMissions(m, { _id: id }, g).map((x) => ({ level: x.level, isEx: x.isEx, count: x.count })).sort((a, b) => a.count - b.count) : [];
+    }
+    return out;
+  }
+
+  /** The mission levels of `levels` that a count `c` clears (rounded, as the UI shows it), plus the way to the next. */
+  function trialLevelValue(levels, c) {
+    if (!levels || !levels.length) return Math.log1p(Math.max(0, c));
+    const shown = Math.round(c);
+    let k = 0;
+    while (k < levels.length && shown >= levels[k].count) k++;
+    if (k === levels.length) return k;
+    const lo = k ? levels[k - 1].count : 0;
+    return k + Math.min(0.999, Math.max(0, c - lo) / Math.max(1, levels[k].count - lo));
+  }
+
+  /**
+   * A mixed deck's value from its count per goal (`counts`): first the targets (a count per goal) it meets, then the way
+   * to them, then the mission levels it clears, summed over the three goals.
+   */
+  function trialMixValue(counts, levels, targets) {
+    let met = 0;
+    let way = 0;
+    let lv = 0;
+    for (const g of TRIAL_GEKISOU_GOALS) {
+      const c = counts[g] || 0;
+      const want = targets && targets[g];
+      if (want > 0) {
+        if (Math.round(c) >= want) met++;
+        way += Math.min(1, c / want);
+      }
+      lv += trialLevelValue(levels && levels[g], c);
+    }
+    return met * 1000 + way * 100 + lv;
+  }
+
+  /**
+   * trialHelper's "mixed" goal: the charts whose three ranges play JUST, COMBO and LUCK, where one live counts for the
+   * three Gekisou missions, and one deck for the three, ranked by trialMixValue (`targets`: per goal the mission level to
+   * reach first; levels from event `eventId`, see trialLevels). The member pool takes each goal's three best (each alone,
+   * distinct characters) and band fillers, snaps the JUST and LUCK ones (trialBuildDeckBy); free snap slots take the
+   * snaps keeping the Gekisou COMBO through a MISS (nothing to an all-Perfect play), then LIFE ones if a member wants them.
+   * Charts' and the deck's `estimate`: {value, byGoal: {just, combo, luck}: trialDeckCount's {ranges, max}}.
+   */
+  function trialMixHelper(opts) {
+    const m = opts.master;
+    const goals = TRIAL_GEKISOU_GOALS;
+    const ownedOnly = !!opts.ownedOnly;
+    const justRate = opts.justRate == null ? 0.05 : Math.min(1, Math.max(0, opts.justRate));
+    const ownedM = new Map((opts.members || []).map((x) => [x.id, x]));
+    const ownedS = new Map((opts.snaps || []).map((x) => [x.id, x]));
+    const battle = opts.battle;
+    const levels = trialLevels(m, Number(opts.eventId) || 0);
+    const targets = {};
+    for (const g of goals) {
+      const want = Number(opts.targets && opts.targets[g]) || 0;
+      const row = levels[g].find((x) => x.level === want);
+      if (row) targets[g] = row.count;
+    }
+
+    const chartsOut = [];
+    for (const x of trialChartBase(m, opts)) {
+      if (!goals.every((g) => x.missions.includes(TRIAL_MISSION[g]))) continue;
+      const ranges = {};
+      for (const g of goals) ranges[g] = trialRanges(battle, x.sid, g);
+      chartsOut.push({
+        scoreId: x.sid, musicId: x.mu._id, bandIds: x.mu._bandIDs || [], difficulty: x.diff, level: x.level, sections: 3,
+        primary: null, rangeMax: null, rangeTotal: null, judgedNotes: x.judgedNotes, totalNotes: x.totalNotes,
+        lengthSec: x.lengthSec, ranges: goals.every((g) => ranges[g]) ? ranges : null, estimate: null,
+      });
+    }
+
+    const allMembers = trialMemberCands(m, (r) => goals.some((g) => TRIAL_SKILL_TYPES[g].member(r)), goals, ownedM, ownedOnly);
+    const justSnap = TRIAL_SKILL_TYPES.just.snaps[0][1];
+    const luckSnap = TRIAL_SKILL_TYPES.luck.snaps[0][1];
+    const allSnaps = collectMatchingSnaps(m, ownedS, ownedOnly, [["gekisouSupportSkillEffects", (r) => justSnap(r) || luckSnap(r)]], null);
+    for (const s of allSnaps) s.gainGoal = s.rows.some(justSnap) ? "just" : "luck";
+
+    const estimateOf = (ranges, slots) => {
+      const byGoal = {};
+      const counts = {};
+      for (const g of goals) {
+        byGoal[g] = trialDeckCount(m, g, ranges[g], slots, justRate);
+        counts[g] = byGoal[g].max;
+      }
+      return { value: trialMixValue(counts, levels, targets), byGoal };
+    };
+    const neutral = (cands) => cands.map((member) => ({ member, snap: null }));
+    const mixSnapFx = (sn, mem) => {
+      const cache = sn.mixCache || (sn.mixCache = new Map());
+      if (cache.has(mem.id)) return cache.get(mem.id);
+      const j = trialSnapFx(m, "just", sn, mem);
+      const l = trialSnapFx(m, "luck", sn, mem);
+      const out = [...j, ...l];
+      out.key = (j.key || "") + "#" + (l.key || "");
+      cache.set(mem.id, out);
+      return out;
+    };
+    // Each member alone: `gain` in its own goal's count, `valueGain` in the deck value.
+    const soloOn = (ranges) => {
+      const base = estimateOf(ranges, []);
+      for (const c of allMembers) {
+        const e = estimateOf(ranges, neutral([c]));
+        c.gain = e.byGoal[c.gainGoal].max - base.byGoal[c.gainGoal].max;
+        c.valueGain = e.value - base.value;
+      }
+      allMembers.sort((a, b) => b.valueGain - a.valueGain || b.gain - a.gain || (b.owned ? 1 : 0) - (a.owned ? 1 : 0) || b.rarity - a.rarity || a.id - b.id);
+    };
+    // The snaps beside `mems` (each alone, at its best slot): `gain` in the deck value, `countGain` in its goal's count.
+    const snapGains = (ranges, mems) => {
+      const slots0 = neutral(mems);
+      const base = estimateOf(ranges, slots0);
+      for (const s of allSnaps) {
+        s.gain = 0;
+        s.countGain = 0;
+        for (let i = 0; i < slots0.length; i++) {
+          const e = estimateOf(ranges, slots0.map((sl, k) => (k === i ? { member: sl.member, snap: s } : sl)));
+          s.gain = Math.max(s.gain, e.value - base.value);
+          s.countGain = Math.max(s.countGain, e.byGoal[s.gainGoal].max - base.byGoal[s.gainGoal].max);
+        }
+      }
+      allSnaps.sort((a, b) => b.gain - a.gain || b.countGain - a.countGain || b.score - a.score || (b.owned ? 1 : 0) - (a.owned ? 1 : 0) || a.id - b.id);
+    };
+    const firstOfEach = (list, k) => {
+      const out = [];
+      const seen = new Set();
+      for (const c of list) {
+        if (seen.has(c.characterId)) continue;
+        seen.add(c.characterId);
+        out.push(c);
+        if (out.length === k) break;
+      }
+      return out;
+    };
+    let fillers = null;
+    const build = (ranges) => {
+      soloOn(ranges);
+      const pool = [];
+      for (const g of goals) pool.push(...firstOfEach(allMembers.filter((c) => c.gainGoal === g && c.gain > 0).sort((a, b) => b.gain - a.gain), 3));
+      snapGains(ranges, firstOfEach(allMembers.filter((c) => pool.includes(c)), 5));
+      const snapPool = allSnaps.slice(0, 6);
+      // Members that only let a snap match its band (the best of each band the leading snaps match), then any to make 5.
+      if (!fillers) fillers = trialFillers(m, ownedM, ownedOnly, new Set(allMembers.map((x) => x.id)), true);
+      const chars = new Set(pool.map((x) => x.characterId));
+      const fill = fillers.filter((x) => !chars.has(x.characterId));
+      const want = new Set();
+      for (const s of snapPool) for (const bid of s.matchBandIds || []) want.add(bid);
+      const extra = [];
+      for (const bid of want) {
+        const f = fill.find((x) => x.bandId === bid && !chars.has(x.characterId));
+        if (f && extra.length < 3) {
+          extra.push(f);
+          chars.add(f.characterId);
+        }
+      }
+      for (const f of fill) {
+        if (chars.size >= 5) break;
+        if (chars.has(f.characterId)) continue;
+        extra.push(f);
+        chars.add(f.characterId);
+      }
+      // Swaps try every snap: once one goal is past its last level, a snap of another goal may still add one.
+      return trialBuildDeckBy((slots) => estimateOf(ranges, slots).value, mixSnapFx, [...pool, ...extra], snapPool, allSnaps);
+    };
+
+    let slots = [];
+    let deckChart = null;
+    const usable = chartsOut.filter((c) => c.ranges);
+    if (usable.length) {
+      // A first deck on the chart giving the most with no skills ranks the charts; the deck is then built on the best.
+      const bare = new Map(usable.map((c) => [c, estimateOf(c.ranges, []).value]));
+      const proxy = usable.reduce((a, c) => (bare.get(c) > bare.get(a) ? c : a), usable[0]);
+      const ref = build(proxy.ranges);
+      for (const c of usable) c.estimate = estimateOf(c.ranges, ref.slots);
+      usable.sort((a, b) => b.estimate.value - a.estimate.value);
+      deckChart = usable.find((c) => c.scoreId === opts.scoreId) || usable[0];
+      slots = build(deckChart.ranges).slots.map((sl) => ({ ...sl }));
+      for (const c of usable) c.estimate = estimateOf(c.ranges, slots);
+      snapGains(deckChart.ranges, slots.map((sl) => sl.member));
+      soloOn(deckChart.ranges);
+    } else {
+      allMembers.sort((a, b) => b.score - a.score || (b.owned ? 1 : 0) - (a.owned ? 1 : 0) || b.rarity - a.rarity || a.id - b.id);
+      slots = firstOfEach(allMembers, 5).map((member) => ({ member, snap: null }));
+    }
+    const coreMemberCount = slots.filter((sl) => sl.member && !sl.member.filler).length;
+
+    // Free snap slots: snaps that still help beside the deck, then the ones keeping the Gekisou COMBO (each on a member
+    // of its band where one is free), then LIFE ones when a member's skill wants LIFE (2001).
+    const used = new Set(slots.map((sl) => sl.snap && sl.snap.id).filter(Boolean));
+    const rest = allSnaps.filter((s) => !used.has(s.id) && s.gain > 0);
+    const skip = new Set([...used, ...rest.map((s) => s.id)]);
+    const keepCombo = collectMatchingSnaps(m, ownedS, ownedOnly, TRIAL_SKILL_TYPES.combo.snaps, skip).map((s) => ({ ...s, filler: true, fillerLabel: "保住激奏 COMBO" }));
+    for (const s of keepCombo) skip.add(s.id);
+    rest.push(...keepCombo);
+    if (slots.some((sl) => sl.member && sl.member.lifeCond)) {
+      rest.push(...collectMatchingSnaps(m, ownedS, ownedOnly, TRIAL_LIFE_SNAPS, skip).map((s) => ({ ...s, filler: true, fillerLabel: "保持 LIFE" })));
+    }
+    for (const s of rest) {
+      const free = slots.filter((sl) => sl.member && !sl.snap);
+      if (!free.length) break;
+      (free.find((sl) => (s.matchBandIds || []).includes(sl.member.bandId)) || free[0]).snap = s;
+    }
+    for (const sl of slots) {
+      sl.bandMatched = !!(sl.member && sl.snap && (sl.snap.matchBandIds || []).includes(sl.member.bandId));
+      if (sl.member && sl.member.filler) fillerText(sl.member, sl.bandMatched, true);
+    }
+    const coreSnapCount = slots.filter((sl) => sl.snap && !sl.snap.filler).length;
+    const inDeck = slots.map((sl) => sl.snap).filter(Boolean);
+    const rankedSnaps = [...inDeck.filter((x) => !x.filler).sort((a, b) => (b.gain || 0) - (a.gain || 0)), ...inDeck.filter((x) => x.filler)];
+    // As listed: each member's and snap's gain in its own goal's count on the deck's chart.
+    for (const c of allMembers) c.score = c.gain || 0;
+    for (const s of allSnaps) s.score = s.countGain || 0;
+
+    for (const c of chartsOut) if (c.estimate) c.primary = c.estimate.value;
+    chartsOut.sort((a, b) => {
+      const ap = a.primary != null ? a.primary : -1;
+      const bp = b.primary != null ? b.primary : -1;
+      return bp - ap || a.level - b.level || a.musicId - b.musicId;
+    });
+    for (const c of chartsOut) delete c.ranges;
+    const outSlots = slots.map((sl) => ({ member: trialPlain(sl.member), snap: trialPlain(sl.snap), bandMatched: !!sl.bandMatched }));
+    return {
+      goal: "mixed",
+      justRate,
+      levels,
+      targets,
+      topMembers: outSlots.map((sl) => sl.member).filter(Boolean),
+      allMembers: allMembers.map(trialPlain),
+      topSnaps: rankedSnaps.map(trialPlain),
+      allSnaps: allSnaps.map(trialPlain),
+      slots: outSlots,
+      coreMemberCount,
+      coreSnapCount,
+      deckChart: deckChart ? { scoreId: deckChart.scoreId, musicId: deckChart.musicId, difficulty: deckChart.difficulty, level: deckChart.level, estimate: deckChart.estimate } : null,
+      snapSummary: null,
       charts: chartsOut,
     };
   }
@@ -7691,7 +7983,7 @@
     TABLES, RANK_NAMES, buildMaster, memberView, snapView, plainDeck,memberLimits, snapLimit, makeContext, deckPower,
     leaderBonuses, cardEventBonus, eventEffects, eventHasChallenge, eventHasTry, eventSpecialSongs, describeEventBonus, payoff, boostRate, eventPoints, eventItems,
     charts, rankThresholds, battleThresholds, battleRequiredScore, scoreRankOf, rankProgress, search, searchSkip, searchAutoSkip, planEvent, currentEvent, perPowerFromMusicData, chartLengthsFromMusicData, musicView,
-    chartNotesFromMusicData, trialHelper, trialMissions, trialEstimate, trialSnapValue, trialRanges, trialRangeCount, luckChain,
+    chartNotesFromMusicData, trialHelper, trialMissions, trialLevels, trialMixValue, trialEstimate, trialSnapValue, trialRanges, trialRangeCount, luckChain,
     parseTime, comboBreakFactors, playShares, accuracyFactor, shareQuantiles, skillWeightsFromMusicData, skillFactor, skillKindOf, liveSkillTerms, liveSkillRate,
     battleFromMusicData, gekisouLevelsOf, battleRates, levelIncrement, memberGekisouInc, gekisouSkillRate, gekisouSupportMatch, gekisouSupportLevelRatio, gekisouSupportTerms, comboScope,
     gekisouSupportRate, gekisouSupportJustStack, justStackShare, widenedJustRate, justWindowRows, justWindowsOf, justProfile,
