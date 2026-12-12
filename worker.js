@@ -360,7 +360,9 @@ async function search(msg) {
       let recIn = {
         ...msg.input, master, event, perPowerByScore: perPower, skillWeights, battle: null,
         lengthByScore: lengths, now: new Date(msg.now),
-        mode: msg.input.mode === "challenge" ? "challenge" : "normal",
+        // The record is set on the song skipped: a challenge or try song keeps its own mode (its songs, its music
+        // type and the event parameter bonus).
+        mode: msg.input.mode === "challenge" || msg.input.mode === "try" ? msg.input.mode : "normal",
         objective: "score", multi: null, perMinute: null, boosts: 0, cpValue: 0,
         skip: false, musicIds: null, compareSongs: true, topK: 1,
       };

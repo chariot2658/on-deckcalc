@@ -11,6 +11,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
@@ -18,6 +20,7 @@ PRESETS = os.path.join(ROOT, "presets")
 PROFILE_ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
 MAX_BODY = 4 * 1024 * 1024
 ORIGINS = {f"http://localhost:{PORT}", f"http://127.0.0.1:{PORT}", f"http://[::1]:{PORT}"}
+ROSTER_REPLACE_LOCK = threading.Lock()
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -59,12 +62,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             name = f"browser-roster-{profile}.json"
         else:
             return self.reply(400, {"error": "bad profile id"})
-        target = os.path.join(PRESETS, name)
-        tmp = target + ".tmp"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.write("\n")
-        os.replace(tmp, target)
+        target = os.path.normpath(os.path.join(PRESETS, name))
+        if not target.startswith(PRESETS + os.sep):
+            return self.reply(400, {"error": "bad profile path"})
+        # Each request gets its own temporary file on the destination filesystem.
+        with tempfile.TemporaryDirectory(dir=PRESETS) as work:
+            tmp = os.path.join(work, "roster.json")
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            # Windows can reject overlapping replacements of the same destination.
+            with ROSTER_REPLACE_LOCK:
+                os.replace(tmp, target)
         self.reply(200, {"saved": os.path.relpath(target, ROOT).replace(os.sep, "/")})
 
 

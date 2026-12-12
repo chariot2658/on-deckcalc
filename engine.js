@@ -4971,14 +4971,16 @@
 
   /**
    * Exact search for Live Skip (Ver.1.2.0+): rewards come from the song's highest historical score rank and the active
-   * deck's event bonuses alone (deck power never affects skip rewards, only breaks ties).
+   * deck's event bonuses alone (deck power never affects skip rewards, only breaks ties). A try song (試煉樂曲) can be
+   * skipped too and pays like a normal live (results/IMG_0199–0204: SS, 10 LB, 61781 pt / 76950 items); mode "try"
+   * keeps the parameter bonus in the power that breaks ties and earns no CP, as a played try live.
    */
   function searchSkip(input) {
     const t0 = Date.now();
     const m = input.master;
     const event = input.event;
     if (!event) return { error: "no-event", results: [] };
-    const mode = input.mode === "challenge" ? "challenge" : "normal";
+    const mode = input.mode === "challenge" || input.mode === "try" ? input.mode : "normal";
     const skipRank = Math.min(7, Math.max(2, Math.round(Number(input.skipRank) || 7)));
     const player = input.player || {};
     const topK = Math.max(1, input.topK || 5);
