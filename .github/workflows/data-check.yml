@@ -138,8 +138,9 @@ jobs:
         if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
         working-directory: deckcalc
         run: node test/try-skip.test.js
+      # Needs no music-data, so it also runs while the others wait for it.
       - name: trial-ui.test.js（試煉輔助頁更新與達標判定）
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.seen.outputs.cache-hit != 'true' }}
         working-directory: deckcalc
         run: node test/trial-ui.test.js
 

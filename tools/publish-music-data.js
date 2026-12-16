@@ -4,8 +4,8 @@
 //
 // - Every chart is converted again with charts.js, the code the browser runs, and has to give the Python build's bytes;
 //   otherwise this fails and the last deployment stays up.
-// - deck-data.json loses its charts' notes (the browser downloads the chart files of the haneoka.org release
-//   tools/fetch-charts.py put in CHARTS and rebuilds them, Charts.fullDeck); the per-chart files and snap labels go.
+// - deck-data.json loses its charts' notes (the browser downloads the chart files tools/fetch-charts.py put in
+//   CHARTS from haneoka.org and rebuilds them, Charts.fullDeck); the per-chart files and snap labels go.
 // - music-data.json loses the texts and master rows nothing here reads.
 const fs = require("fs");
 const path = require("path");
@@ -26,8 +26,6 @@ const CHARTS_URL = "https://haneoka.org/assets/intl/Assets/AddressableResources/
 (async () => {
   const data = arg("data"), charts = arg("charts");
   const original = path.join(charts, "intl", "original");
-  const { release } = JSON.parse(fs.readFileSync(path.join(charts, "manifest.json"), "utf8")).servers.intl;
-  if (!/^r-[0-9a-f]{20}$/.test(release || "")) throw new Error("the charts' manifest names no haneoka.org release");
   const replayRoot = path.join(data, "replay");
   const [oldName] = fs.readdirSync(replayRoot);
   const oldDir = path.join(replayRoot, oldName);
@@ -53,7 +51,7 @@ const CHARTS_URL = "https://haneoka.org/assets/intl/Assets/AddressableResources/
   delete manifest.snapLabels;
   manifest.deckData = { ...manifest.deckData, sha256: sha256(stripped), bytes: Buffer.byteLength(stripped) };
   manifest.chartSource = {
-    url: CHARTS_URL, release, deckSha256: sha256(deckText),
+    url: CHARTS_URL, deckSha256: sha256(deckText),
     charts: deck.charts.map((c) => ({ scoreId: c.scoreId, key: c.asset.key, sha256: c.asset.sha256 })),
   };
   const manifestText = JSON.stringify(manifest) + "\n";
@@ -71,7 +69,7 @@ const CHARTS_URL = "https://haneoka.org/assets/intl/Assets/AddressableResources/
   for (const s of md.songs) for (const k of SONG_TEXT) delete s[k];
   md.replay = { ...md.replay, manifestUrl: `replay/${name}/manifest.json`, sha256: name };
   fs.writeFileSync(file, JSON.stringify(md));
-  console.log(`${deck.charts.length} charts identical to the build; deck data ${deckText.length} -> ${stripped.length} bytes; charts of ${release}`);
+  console.log(`${deck.charts.length} charts identical to the build; deck data ${deckText.length} -> ${stripped.length} bytes`);
 })().catch((e) => {
   console.error(String((e && e.stack) || e));
   process.exit(1);
