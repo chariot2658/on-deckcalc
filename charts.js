@@ -561,15 +561,16 @@
 
   const fileOf = (key) => key.replace(/^Live\/MusicScore\//, "") + ".bytes";
 
-  // A chart file of the release the data was built on (haneoka.org serves the current one if that release is gone; the
-  // deck's hash decides). Waits a little longer after each failure, as for a 429.
+  // A chart file as haneoka.org has it now; whether it is the one the data was built on, the deck's hash decides.
+  // "no-cache" asks the server whether a copy the browser kept (6 hours, stale ones up to a week) is still current.
+  // Waits a little longer after each failure, as for a 429.
   async function download(source, key) {
-    const url = source.url + fileOf(key) + (source.release ? "?release=" + encodeURIComponent(source.release) : "");
+    const url = source.url + fileOf(key);
     let last = null;
     for (let attempt = 0; attempt < 4; attempt++) {
       if (attempt) await new Promise((ok) => setTimeout(ok, 500 * 2 ** attempt));
       try {
-        const res = await fetch(url, { credentials: "omit" });
+        const res = await fetch(url, { credentials: "omit", cache: "no-cache" });
         if (res.ok) return new Uint8Array(await res.arrayBuffer());
         last = "HTTP " + res.status;
         if (res.status === 404) break;
@@ -582,7 +583,7 @@
 
   /**
    * The whole deck data, from the published file without notes (`stripped`, ending in an empty "charts" list) and
-   * manifest.chartSource: {url, release, charts: [{scoreId, key, sha256}], deckSha256} (tools/publish-music-data.js).
+   * manifest.chartSource: {url, charts: [{scoreId, key, sha256}], deckSha256} (tools/publish-music-data.js).
    */
   async function fullDeck(stripped, source, width = 32) {
     const tail = "]}\n";

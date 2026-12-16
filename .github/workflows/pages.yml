@@ -33,19 +33,8 @@ jobs:
       - name: 固定的工具版本
         run: cat deckcalc/tools/build-pins.env >> "$GITHUB_ENV"
 
-      # The charts of haneoka.org's current release (tools/fetch-charts.py), downloaded once per release. A new release
-      # rebuilds the data only when the charts changed.
-      - name: haneoka.org 的 release
-        id: release
-        run: |
-          release=$(curl -fsSI --retry 3 https://haneoka.org/api/v1/servers/intl/sources/tree | tr -d '\r' | awk -F': ' 'tolower($1) == "x-haneoka-release-id" { print $2 }')
-          test -n "$release"
-          echo "release=$release" >> "$GITHUB_OUTPUT"
-      - name: 譜面（快取）
-        uses: actions/cache@v6
-        with:
-          path: charts
-          key: charts-${{ steps.release.outputs.release }}
+      # haneoka.org's current charts (tools/fetch-charts.py). It does not name its releases, so every run downloads them
+      # (7 MB), and the data is rebuilt only when their hash changed.
       - name: 下載譜面
         run: python3 -I deckcalc/tools/fetch-charts.py --out charts
 

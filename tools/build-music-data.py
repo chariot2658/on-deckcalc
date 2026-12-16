@@ -3,7 +3,7 @@
 nnnotes' own build has failed since 2026-11-02 and its repository has had no commit since 10-27, so this runs its
 exporter (nnnotes.musicdata.export, with all its checks) with the inputs it could not get elsewhere replaced:
 
-  - charts: haneoka.org's intl release (tools/fetch-charts.py) instead of the game catalog. Through nnnotes' converter
+  - charts: haneoka.org's intl files (tools/fetch-charts.py) instead of the game catalog. Through nnnotes' converter
     the same files (then from haneoka-gakuen/ournotes-charts, gone since 2026-11-10) gave the notes, skill events and
     fevers of all 372 charts published on 2026-10-30, exactly;
   - the deck model: the `ournotes-deck chart-stats` command instead of the Python extension, the same Rust code at the
