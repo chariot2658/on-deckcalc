@@ -207,8 +207,44 @@ for (const mode of ["normal", "challenge"]) {
     for (const v of mv) byChar.set(v.characterId, (byChar.get(v.characterId) || []).concat([v]));
     const C = [...byChar.values()];
     const snapPerms = [...perms(svs, 5)];
-    const x = (c, order, sp) =>
-      snapSkill ? order.reduce((a, v, i) => a + ((sp[i] && snapSkill.byScore.get(c.scoreId).get(E.snapSkillKey(m, v, sp[i]))) || 0), 0) : 0;
+    // Independent oracle for this fixture. Distribute Great counts one note at a time
+    // instead of using the engine's binomial recurrence. Both conditional rows on #54
+    // have the same Great cap. #70 also has a separately measured extension.
+    const pairs = new Map(cs.map((c) => {
+      const sid = c.scoreId;
+      const n = m.musicScores.get(sid)._fullComboCount;
+      const p = ((1 - acc.perfectRate) * n - acc.breaks) / (n - acc.breaks);
+      const keep = 1 - 0.2 * p;
+      const w = sw.byScore.get(sid);
+      const catchRate = (cap) => {
+        if (!cap) return 0;
+        let converted = 0, notes = 0;
+        for (const count of sw.windows.get(sid)) {
+          const prob = Array(cap + 1).fill(0);
+          prob[0] = 1;
+          for (let i = 0; i < count; i++) for (let k = cap; k > 0; k--) {
+            const moved = prob[k - 1] * p;
+            prob[k - 1] -= moved;
+            prob[k] += moved;
+          }
+          converted += prob.reduce((sum, x, k) => sum + k * x, 0);
+          notes += count;
+        }
+        return converted / notes;
+      };
+      const catches = new Map(svs.map((s) => [s, catchRate(s.id === 54 ? 5 : s.id === 70 ? 3 : 0)]));
+      return [c, new Map(mv.map((v) => {
+        const live = E.liveSkillRate(m, [v], sid, sw);
+        const restricted = E.liveSkillTerms(m, v, sw.kinds).reduce((a, [q, f]) =>
+          a + (sw.kinds[q].effectType === 2004 ? w[q] * f : 0), 0);
+        return [v, new Map(svs.map((s) => {
+          const measured = snapSkill?.byScore.get(sid).get(E.snapSkillKey(m, v, s)) || 0;
+          const caught = catches.get(s);
+          const extra = 0.2 * (w[0] + live) * caught - 0.8 * restricted * (p - caught);
+          return [s, live + measured + extra / keep];
+        }))];
+      }))];
+    }));
     let best = -1;
     for (const cc of comb(C.length, 5)) {
       for (const set of prod(cc.map((i) => C[i]))) {
@@ -218,7 +254,8 @@ for (const mode of ["normal", "challenge"]) {
           for (const sp of snapPerms) {
             const power = E.deckPower(m, order, sp, music, ctx);
             for (const c of cs) {
-              const rate = (c.perPower + E.liveSkillRate(m, set, c.scoreId, sw) + x(c, order, sp)) * E.accuracyFactor(m, c.scoreId, acc);
+              const rates = pairs.get(c);
+              const rate = order.reduce((a, v, i) => a + rates.get(v).get(sp[i]), c.perPower) * E.accuracyFactor(m, c.scoreId, acc);
               best = Math.max(best, power * rate);
             }
           }

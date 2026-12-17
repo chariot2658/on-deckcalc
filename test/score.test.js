@@ -1,6 +1,6 @@
 // Score objective with snap skills: the search's best deck against ournotes-deck's proven best (its `recommend` with
 // metric score: whole-live simulation with snap skills, mean over the 120 performance orders) for presets/my-roster.json,
-// on the three challenge songs of event 1 (event parameter bonus) and three free lives; and the snap skill rates the
+// on the three challenge songs of event 1 (event parameter bonus) and seven free lives; and the snap skill rates the
 // replay measures (five copies in one run = the mean over positions; one rate per pairing key).
 // Needs ../data/replay (node test/fetch-replay.js); skipped without it.
 // Run: node test/score.test.js
@@ -25,6 +25,9 @@ const now = new Date("2026-10-06T12:00:00+08:00");
 // ournotes-deck v0.0.3 (31d7448), recommend {execution: live theoreticalBest, scenario: challenge row / free, metric:
 // score, strategy: branchAndBound} on deck data 0947498b with this roster: Complete, proven. The best deck as
 // [leader, [member, snap] pairs], its power and expected score x 120.
+// Also verified 2026-12-14 against StarMoe ournotes-deck search-697a47b99406 (a6be0f5c).
+// The last four cases are from this second solver. It proved optimality on the TW replay data
+// using the same roster, free Live / manual event 1, expert, no Great, mean over orders.
 const REF = [
   { mode: "challenge", musicId: 100109, scoreId: 10010903, leader: 58, pairs: [[32, 37], [39, 56], [58, 63], [59, 61], [60, 53]], power: 597530, sum: 358858224 },
   { mode: "challenge", musicId: 100056, scoreId: 10005603, leader: 58, pairs: [[32, 37], [39, 56], [58, 63], [59, 61], [60, 53]], power: 597530, sum: 366742512 },
@@ -32,6 +35,10 @@ const REF = [
   { mode: "normal", musicId: 100109, scoreId: 10010903, leader: 58, pairs: [[32, 51], [39, 56], [58, 53], [59, 61], [60, 60]], power: 479945, sum: 288321384 },
   { mode: "normal", musicId: 100054, scoreId: 10005403, leader: 58, pairs: [[32, 51], [39, 56], [58, 53], [59, 61], [60, 60]], power: 472565, sum: 280145040 },
   { mode: "normal", musicId: 100094, scoreId: 10009403, leader: 58, pairs: [[32, 51], [39, 56], [58, 53], [59, 61], [60, 60]], power: 479945, sum: 279067608 },
+  { mode: "normal", musicId: 100001, scoreId: 10000103, leader: 58, pairs: [[32, 51], [39, 56], [58, 53], [59, 61], [60, 60]], power: 470734, sum: 283531872 },
+  { mode: "normal", musicId: 100017, scoreId: 10001703, leader: 58, pairs: [[32, 51], [39, 56], [58, 53], [59, 61], [60, 60]], power: 478114, sum: 278271144 },
+  { mode: "normal", musicId: 100087, scoreId: 10008703, leader: 58, pairs: [[32, 51], [39, 56], [58, 53], [59, 61], [60, 60]], power: 470734, sum: 270085344 },
+  { mode: "normal", musicId: 100096, scoreId: 10009603, leader: 58, pairs: [[32, 51], [39, 56], [58, 53], [59, 61], [60, 60]], power: 483717, sum: 291107928 },
 ];
 
 (async () => {
@@ -144,6 +151,37 @@ const REF = [
     }
     assert.ok(ratios.length >= 10 && ratios.every((x) => Math.abs(x - 1) < 0.25), ratios.map((x) => x.toFixed(3)).join(" "));
     console.log(`snap 76's score-up ramp: rough estimate / replay ${Math.min(...ratios).toFixed(3)}–${Math.max(...ratios).toFixed(3)} on ${ratios.length / 2} charts`);
+  }
+
+  // The all-max roster misses identical effects reached at different skill levels.
+  // Compare every key independently, with both matching and non-matching band conditions.
+  {
+    const members = [[1, 4], [27, 1], [28, 5], [53, 4], [26, 5], [51, 4], [31, 5], [72, 5], [87, 5]]
+      .map(([id, skillLevel]) => ({ id, level: 1, skillLevel }));
+    const snaps = [1, 6, 61, 76, 89, 92].map((id) => ({ id, level: 1, rank: 5 }));
+    const { pairs } = E.scoreScope({ master: m, members, snaps, perPowerByScore: perPower,
+      musicIds: [100017], difficulties: ["expert"], now });
+    const separate = new Map();
+    const group = (i, j) => {
+      const key = E.snapSkillKey(m, E.memberView(m, members[i], {}), E.snapView(m, snaps[j]));
+      assert.ok(key);
+      separate.set(key, { key, member: members[i], snap: snaps[j] });
+      const pair = pairs.find((p) => p.keys.includes(key));
+      assert.ok(pair);
+      return pair;
+    };
+    members.forEach((_, i) => snaps.forEach((_, j) => group(i, j)));
+    assert.equal(pairs.reduce((n, p) => n + p.keys.length, 0), separate.size);
+    for (const i of [0, 2, 4]) assert.strictEqual(group(i, 0), group(i + 1, 2));
+    assert.notStrictEqual(group(2, 0), group(6, 0), "different member condition");
+    assert.notStrictEqual(group(7, 2), group(8, 2), "retain per-card keys");
+    const sid = 10001703;
+    const b = E.battleFromMusicData(md).byScore.get(sid);
+    const room = S.gekisouPlay({ ranks: [1, 2, 3, 4, 5], justRate: 0.5 }, b.percents, m.justTypes, [b.seeds[0].seed]);
+    for (const g of [null, room]) {
+      const expected = S.snapSkillRates(session, m, sid, [...separate.values()], g);
+      assert.deepStrictEqual(S.snapSkillRates(session, m, sid, pairs, g), expected);
+    }
   }
 
   // Pairing classes (snapSkillClass), every card owned: each key measured alone scores as its class's one measurement,

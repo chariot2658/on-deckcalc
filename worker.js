@@ -1,5 +1,5 @@
 // Runs the deck search and the live simulation off the main thread.
-importScripts("engine.js", "charts.js", "simulate.js");
+importScripts("core/power.js", "core/gekisou.js", "core/accuracy.js", "search/assignment.js", "search/budget.js", "search/protection.js", "search/sets.js", "search/room.js", "search/score.js", "search/skip.js", "search/trial.js", "engine.js", "charts.js", "simulate.js");
 
 let master = null;
 let masterLang = null;
@@ -25,6 +25,7 @@ self.onmessage = (e) => {
         ? {
           kinds: msg.skillWeights.kinds, byScore: new Map(msg.skillWeights.byScore.map(([k, w]) => [k, Float64Array.from(w)])),
           noteRate: new Map(msg.skillWeights.noteRate || []),
+          windows: new Map(msg.skillWeights.windows || []),
         }
         : null;
       battle = msg.battle || null;
@@ -37,9 +38,11 @@ self.onmessage = (e) => {
       comboShares.clear();
       comboRanks.clear();
       snapRates.clear();
-      rewardRuns = new Map();
+      replayRuns = new Map();
       savedSamples.clear();
-      savedResults.clear();
+      savedResults = new Map();
+      searchResults = new Map();
+      recordCache = null;
       self.postMessage({ type: "ready" });
     } else if (msg.type === "search") {
       search(msg);
@@ -47,11 +50,41 @@ self.onmessage = (e) => {
       savedDecks(msg);
     } else if (msg.type === "simulate") {
       simulate(msg);
+    } else if (msg.type === "trialReplay") {
+      trialReplay(msg);
     }
   } catch (err) {
     self.postMessage({ type: "error", id: msg.id, message: String((err && err.stack) || err) });
   }
 };
+
+// Count simultaneous hits in the same replay. Never multiply separate per-mission averages.
+async function trialReplay({ id, scoreId, members, snaps, justRate, targets }) {
+  try {
+    const chart = battle.byScore.get(scoreId);
+    const s = await replaySession();
+    const tpl = JSON.parse(s.template(scoreId, 600000, 60));
+    const perf = Simulate.performers(master, members, snaps);
+    const mv = members.map((o) => Engine.memberView(master, o, {}));
+    const sv = snaps.map((o) => o && Engine.snapView(master, o));
+    const justBoost = Engine.justTimeline(Engine.deckJustProfile(master, mv, sv), justRate);
+    const seeds = Simulate.luckSeeds(chart.replaySeeds || [], 128);
+    const fields = { just: "justCount", combo: "combo", luck: "luckPoints" };
+    const goals = Object.entries(targets).map(([goal, count]) => ({
+      field: fields[goal], count, at: Engine.trialRanges(battle, scoreId, goal)[0].index,
+    }));
+    let hits = 0;
+    for (const seed of seeds) {
+      const req = Simulate.gekisouRequest(s, tpl, scoreId, { ranks: [3, 3, 3], justRate, justTypes: master.justTypes, seeds: [seed], justBoost });
+      const { ranges } = JSON.parse(s.run(JSON.stringify({ ...req, performers: perf, skillOrder: [0, 1, 2, 3, 4] })));
+      if (goals.every(({ field, count, at }) => ranges[at][field] >= count)) hits++;
+    }
+    self.postMessage({ type: "trialReplay", id, hits, total: seeds.length });
+  } catch (err) {
+    session = null;
+    self.postMessage({ type: "error", id, message: String(err.message || err) });
+  }
+}
 
 const replaySession = () => {
   if (!replay) throw new Error("music-data.json has no replay data");
@@ -73,7 +106,11 @@ const arenaKey = (missions) => missions.join("");
 function arenaSession(missions) {
   if (!replay) throw new Error("music-data.json has no replay data");
   const key = arenaKey(missions);
-  if (!arenaSessions.has(key)) arenaSessions.set(key, Simulate.loadReplay(replay.musicDataUrl, replay.pointer, arenaPatch(missions)));
+  if (!arenaSessions.has(key)) {
+    const load = Simulate.loadReplay(replay.musicDataUrl, replay.pointer, arenaPatch(missions));
+    arenaSessions.set(key, load);
+    load.catch(() => { if (arenaSessions.get(key) === load) arenaSessions.delete(key); });
+  }
   return arenaSessions.get(key);
 }
 
@@ -342,9 +379,47 @@ async function comboRankOf(input, id, pool = null) {
 // A public room's random song (multi without pickSong): decks by the mean over the songs.
 const randomRoom = (input) => !!(input.mode === "normal" && input.multi && input.multi.players >= 1 && !input.multi.pickSong);
 
+// Keep the last few complete results of each kind, including the CP valuation search.
+// A new request ID or another second on the clock doesn't change the computation.
+// A newly released chart, a different event or any change to a search input does.
+let savedResults = new Map();
+let searchResults = new Map();
+const RESULT_LIMIT = 4;
+function resultKey(msg) {
+  let settings = { ...msg.input, master, now: new Date(msg.now) };
+  if (settings.arena) settings = Engine.arenaInput(settings);
+  const multi = !settings.arena && settings.mode === "normal" && settings.multi?.players >= 1;
+  const available = multi && battle?.power ? new Map([...perPower, ...[...battle.byScore.keys()].map((sid) => [sid, 1])]) : perPower;
+  const chartIds = Engine.charts(master, available, settings).map((c) => c.scoreId);
+  // An arena formation can span the event boundary without a change
+  // of regulation or available charts. Its event payoff cannot.
+  const eventPay = !!settings.arena && Engine.eventActive(master.events.get(msg.eventId), settings.now);
+  return JSON.stringify([msg.eventId, msg.input, chartIds, eventPay]);
+}
+
+function recent(cache, key) {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
+  return value;
+}
+
+function remember(cache, key, value, limit) {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > limit) cache.delete(cache.keys().next().value);
+}
+
+// Keep only the last successful record search. Boosts and the skip objective affect the
+// bonus team and settlement, never the solo performance that sets the song's record.
+let recordCache = null;
 async function search(msg) {
+  const pool = replay ? lazyPool() : null;
   try {
     const started = Date.now();
+    const budget = Engine.searchBudget(msg.input.searchMode);
     if (msg.input && msg.input.skip) {
       const event = master.events.get(msg.eventId) || null;
       if (msg.input.skipRank > 0) {
@@ -366,26 +441,29 @@ async function search(msg) {
         objective: "score", multi: null, perMinute: null, boosts: 0, cpValue: 0,
         skip: false, musicIds: null, compareSongs: true, topK: 1,
       };
+      const chartIds = Engine.charts(master, perPower, recIn).map((c) => c.scoreId);
+      const key = JSON.stringify([msg.eventId, { ...msg.input, boosts: 0, objective: "score", topK: 1 }, chartIds]);
+      const cached = recordCache?.key === key ? recordCache : null;
       let snapError = null;
       try {
-        ({ input: recIn } = await scoreInput(recIn, msg.id, false, null, true));
+        if (!cached) ({ input: recIn } = await scoreInput(recIn, msg.id, false, pool, true));
       } catch (err) {
         session = null;
         snapError = String((err && err.message) || err);
         console.warn("snap skill rates unavailable", err);
       }
-      const recOut = Engine.search({ ...recIn, songTopK: 3 });
-      if (recOut.error || !recOut.results.length) {
+      const recOut = cached ? null : Engine.search({ ...recIn, songTopK: budget.recordPool });
+      if (recOut && (recOut.error || !recOut.results.length)) {
         self.postMessage({
           type: "result", id: msg.id, error: recOut.error || "no-charts", results: [], songs: [],
           skip: true, skipAuto: true, stats: { ...(recOut.stats || {}), ms: Date.now() - started },
         });
         return;
       }
-      const candidates = recOut.songCandidates?.length ? recOut.songCandidates : recOut.songs;
-      let simulations = [];
+      const candidates = cached ? cached.candidates : recOut.songCandidates?.length ? recOut.songCandidates : recOut.songs;
+      let simulations = cached ? cached.simulations : [];
       let recordError = null;
-      if (replay) {
+      if (!cached && replay) {
         try {
           const tasks = candidates.map((d) => {
             const { members, snaps } = slim(d);
@@ -394,7 +472,10 @@ async function search(msg) {
               perf: Simulate.performers(master, members, snaps), gekisou: null,
             };
           });
-          simulations = await replayRewardTasks(tasks, gekisouCtx(recIn), msg.id);
+          simulations = await replayTasks(tasks, gekisouCtx(recIn), msg.id, pool);
+          if (!snapError && simulations.every(usableReplay)) {
+            recordCache = { key, candidates, simulations, snapSkills: !!recIn.snapSkill };
+          }
         } catch (err) {
           session = null;
           recordError = String((err && err.message) || err);
@@ -407,12 +488,19 @@ async function search(msg) {
         songs: [], rate: out.rate, gekisou: null, random: false, skip: true, skipRank: out.skipRank, skipAuto: true,
         recordDeck: slimResult(out.recordDeck), recordSongCount: out.recordSongCount,
         medianSkip: out.medianSkip, unplayedSkip: out.unplayedSkip,
-        stats: { ...out.stats, ms: Date.now() - started },
-        snapSkills: !!recIn.snapSkill, snapError, recordError, rewardError: null, replayedRewards: false, measuredSongs: null,
+        stats: { ...out.stats, ms: Date.now() - started, recordCached: !!cached },
+        snapSkills: cached ? cached.snapSkills : !!recIn.snapSkill, snapError, recordError, rewardError: null, replayedRewards: false, measuredSongs: null,
       });
       return;
     }
-    let input = await engineInput(msg);
+    const cache = searchResults;
+    const key = resultKey(msg);
+    const cached = recent(cache, key);
+    if (cached) {
+      self.postMessage({ ...cached, id: msg.id, stats: { ...cached.stats, ms: Date.now() - started, cached: true } });
+      return;
+    }
+    let input = await engineInput(msg, pool);
     let approx = [];
     let snapError = null;
     // Points and items in a challenge live or try live (its few songs) also take measured snap skill rates, in place of
@@ -420,7 +508,7 @@ async function search(msg) {
     // (1.37× the replay on 怪物 EXPERT, 2026-11-07) showed an S deck as SS. Without them the search keeps the estimate.
     if (input.objective === "score" || input.mode === "challenge" || input.mode === "try") {
       try {
-        ({ input, approx } = await scoreInput(input, msg.id, randomRoom(input)));
+        ({ input, approx } = await scoreInput(input, msg.id, randomRoom(input), pool));
       } catch (err) {
         session = null;
         snapError = String((err && err.message) || err);
@@ -436,57 +524,77 @@ async function search(msg) {
     const topK = input.topK || 5;
     const smallScope = input.mode === "challenge" || input.mode === "try" || (input.musicIds && input.musicIds.length <= 4);
     const opts = eventReplay ? {
-      ...input, replayPayoff: true, topK: Math.max(random ? SAVED_POOL : REPLAY_POOL, topK), compareSongs: input.compareSongs || smallScope,
-      songTopK: smallScope ? REPLAY_POOL : 4, chartCandidateMargin: input.perMinute || smallScope ? 1 : 0.10,
-    } : scoreReplay ? { ...input, topK: Math.max(REPLAY_POOL, topK) } : input;
+      ...input, replayPayoff: true, topK: Math.max(random ? budget.savedPool : budget.replayPool, topK), compareSongs: input.compareSongs || smallScope,
+      songTopK: smallScope ? budget.replayPool : budget.songPool, chartCandidateMargin: input.perMinute || smallScope ? 1 : budget.chartMargin,
+    } : scoreReplay ? { ...input, topK: Math.max(budget.replayPool, topK) } : input;
     const out = Engine.search(opts);
     let rewardError = null;
     if (eventReplay && out.results.length) {
       try {
-        Object.assign(out, await rerankRewards(input, out, msg.id));
+        Object.assign(out, await rerankRewards(input, out, msg.id, pool));
       } catch (err) {
         session = null;
         rewardError = String((err && err.message) || err);
         console.warn("replay rewards unavailable", err);
       }
     }
+    let scoreError = null;
     if (scoreReplay && out.results.length) {
       const cx = gekisouCtx(input);
-      const s = await cx.session();
-      for (const d of out.results) {
-        const members = d.members.map((v) => ({ id: v.id, skillLevel: v.liveSkillLevel, gekisouSkillLevel: v.gekisouSkillLevel }));
-        const gekisou = { ...out.gekisou, justBoost: Engine.deckJustBoost(d, out.gekisou.justRate) };
-        d.sim = simulateDeck(s, d.chart.scoreId, d.displayPower, members, d.snaps.map((x) => (x ? { id: x.id, rank: x.rank } : null)), gekisou, cx.battle, d.rankModel);
+      try {
+        const tasks = out.results.map((d) => {
+          const { members, snaps } = slim(d);
+          const gekisou = { ...out.gekisou, justBoost: Engine.deckJustBoost(d, out.gekisou.justRate) };
+          return orderTask(cx, { scoreId: d.chart.scoreId, power: d.displayPower, members, snaps,
+            gekisou, rankModel: d.rankModel, searchMode: input.searchMode });
+        });
+        const sims = await replayTasks(tasks, cx, msg.id, pool);
+        requireReplays(tasks, sims);
+        // Only change the ranking once every candidate has comparable scores.
+        out.results.forEach((d, i) => { d.sim = sims[i]; });
+        out.results.sort((a, b) => b.sim.mean * b.accuracy - a.sim.mean * a.accuracy);
+        // A different formation or difficulty can win after replay. Keep the
+        // best replayed entry for each represented song, including candidates
+        // below the displayed top K. Other songs keep their search estimates.
+        if (input.compareSongs && out.songs?.length) {
+          const winners = new Map();
+          for (const d of out.results) if (!winners.has(d.chart.musicId)) winners.set(d.chart.musicId, d);
+          out.songs = out.songs.map((d) => winners.get(d.chart.musicId) || d);
+        }
+      } catch (err) {
+        session = null;
+        scoreError = String(err.message || err);
+        console.warn("score replays unavailable", err);
       }
-      const mean = (d) => (d.sim ? d.sim.mean * d.accuracy : d.estScore);
-      out.results.sort((a, b) => mean(b) - mean(a));
     }
     const results = out.results.slice(0, topK).map(slimResult);
     const songs = (input.compareSongs ? out.songs || [] : []).map(slimResult).concat(approx.map((d) => ({ ...slim(d), approx: true })));
-    self.postMessage({
+    const result = {
       type: "result", id: msg.id, error: out.error || null, results, songs, rate: out.rate, gekisou: out.gekisou, random: !!out.random,
       stats: { ...out.stats, ms: Date.now() - started },
       snapSkills: !!input.snapSkill, snapError, rewardError, replayedRewards: !!out.replayedRewards,
       measuredSongs: input.snapSkill ? input.musicIds || null : null,
-    });
+      ...(scoreError ? { scoreError } : {}),
+    };
+    if (!out.error && results.length && !input.prepareFailed && !snapError && !rewardError &&
+        (!eventReplay || out.replayedRewards) && !scoreError) {
+      remember(cache, key, result, RESULT_LIMIT);
+    }
+    self.postMessage(result);
   } catch (err) {
     self.postMessage({ type: "error", id: msg.id, message: String((err && err.stack) || err) });
+  } finally {
+    pool?.close();
   }
 }
 
-// Widen the estimate's candidate pool before replay. Replay orders can change the ranking inside it.
-const REPLAY_POOL = 15;
 // A repeated search can reuse the replay outcomes even if the user changes the reward target or boosts.
-let rewardRuns = new Map();
-const REWARD_RUN_LIMIT = 4096;
+let replayRuns = new Map();
+const REPLAY_RUN_LIMIT = 4096;
 const gekisouOn = (input) => {
   const b = gekisouCtx(input).battle;
   return !!(input.mode === "normal" && input.multi && input.multi.players >= 1 && b && b.power);
 };
-
-// Seeds a chart with a LUCK range is played on (Simulate.luckSeeds): the mean of a strong LUCK deck is then within about
-// 1% (8 seeds: 3%), for about 0.5 s more per deck.
-const LUCK_SEEDS = 64;
 
 function replayGekisou(scoreId, gekisou, bat, rank, seedCount) {
   if (!gekisou) return null;
@@ -497,11 +605,24 @@ function replayGekisou(scoreId, gekisou, bat, rank, seedCount) {
   return gk;
 }
 
-// Simulate.orderScores of one deck; gekisou ({rank, ranks, justRate}, a search's, with the deck's `justBoost` when it has
-// Just windows: Engine.deckJustBoost) plays with Gekisou on: a chart with a LUCK range on LUCK_SEEDS seeds, others on
-// their first published seed (nothing else draws from the seed). `bat`: the Gekisou data of the live (gekisouCtx).
-function simulateDeck(s, scoreId, power, members, snaps, gekisou, bat = battle, rank = null) {
-  return Simulate.orderScores(s, scoreId, power, Simulate.performers(master, members, snaps), replayGekisou(scoreId, gekisou, bat, rank, LUCK_SEEDS));
+// Private-room rankings and the UI preview use all 120 orders. On a LUCK chart
+// orderScores shifts all orders by the seed mean. Reward settlement uses individual
+// runs instead, even if the inputs happen to contain the exact same seeds.
+function orderTask(cx, { scoreId, power, members, snaps, gekisou, rankModel, searchMode }) {
+  return {
+    type: "orderScores", patch: cx.patch, scoreId, power,
+    perf: Simulate.performers(master, members, snaps),
+    gekisou: replayGekisou(scoreId, gekisou, cx.battle, rankModel, Engine.searchBudget(searchMode).scoreSeeds),
+  };
+}
+
+function usableReplay(sim) {
+  return sim?.scores?.length && Number.isFinite(sim.mean) && sim.scores.every(Number.isFinite);
+}
+
+function requireReplays(tasks, sims) {
+  const missing = sims.findIndex((sim) => !usableReplay(sim));
+  if (missing >= 0) throw new Error(`譜面 ${tasks[missing].scoreId} 缺少可用的回放分數`);
 }
 
 function slimResult(d) {
@@ -517,8 +638,15 @@ function rankSummary(dist) {
   return { rank: median.rank, rankName: median.rankName, rankChance, rankDist };
 }
 
+// A Bad/Miss conversion changes the whole distribution of surviving combo lengths.
+function deckRewards(models, input, d) {
+  const key = d.breakLimit ? d.chart.scoreId + "|" + d.breakLimit : d.chart.scoreId;
+  if (!models.has(key)) models.set(key, Engine.rewardModel(input, d.chart, d.breakLimit));
+  return models.get(key);
+}
+
 function settleDeck(input, d, sim, pay) {
-  const p = pay(sim.scores, d.pointBonus, d.itemBonus);
+  const p = pay(sim.scores, d.pointBonus, d.itemBonus, d.greatScale);
   const next = {
     ...d, sim, ...rankSummary(p.rankDist), expectedPoints: p.points, expectedItems: p.items, expectedCp: p.cp,
     points: Math.round(p.points), items: Math.round(p.items), cp: Math.round(p.cp),
@@ -540,7 +668,8 @@ function settleDeck(input, d, sim, pay) {
   return next;
 }
 
-async function rerankRewards(input, out, id) {
+async function rerankRewards(input, out, id, pool) {
+  const budget = Engine.searchBudget(input.searchMode);
   const cx = gekisouCtx(input);
   const candidates = new Map();
   const keyOf = (c) => {
@@ -558,21 +687,18 @@ async function rerankRewards(input, out, id) {
     const members = d.members.map((v) => ({ id: v.id, skillLevel: v.liveSkillLevel, gekisouSkillLevel: v.gekisouSkillLevel }));
     const snaps = d.snaps.map((x) => x ? { id: x.id, rank: x.rank } : null);
     const gk = out.gekisou && { ...out.gekisou, justBoost: Engine.deckJustBoost(d, out.gekisou.justRate) };
-    const samples = out.random ? (cx.battle?.byScore.get(sid)?.luck ? SHOW_RUNS : RANK_RUNS) : undefined;
+    const samples = out.random ? (cx.battle?.byScore.get(sid)?.luck ? budget.showRuns : budget.rankRuns) : undefined;
     return {
       type: "rewardScores", patch: cx.patch, scoreId: sid, power: d.displayPower,
-      perf: Simulate.performers(master, members, snaps), gekisou: replayGekisou(sid, gk, cx.battle, d.rankModel, samples || 120), samples,
+      perf: Simulate.performers(master, members, snaps), gekisou: replayGekisou(sid, gk, cx.battle, d.rankModel, samples || budget.rewardSeeds), samples,
     };
   });
-  const sims = await replayRewardTasks(tasks, cx, id);
-  const missing = sims.findIndex((sim) => !sim || !sim.scores?.length || !Number.isFinite(sim.mean) || !sim.scores.every(Number.isFinite));
-  if (missing >= 0) throw new Error(`譜面 ${tasks[missing].scoreId} 缺少可用的回放分數`);
+  const sims = await replayTasks(tasks, cx, id, pool);
+  requireReplays(tasks, sims);
   const models = new Map();
   const scored = new Map([...candidates.keys()].map((key, i) => {
     const d = decks[i];
-    const sid = d.chart.scoreId;
-    if (!models.has(sid)) models.set(sid, Engine.rewardModel(input, d.chart));
-    return [key, settleDeck(input, d, sims[i], models.get(sid))];
+    return [key, settleDeck(input, d, sims[i], deckRewards(models, input, d))];
   }));
   const cmp = (a, b) => b.score - a.score || b.power - a.power;
   const replayedRewards = true;
@@ -584,10 +710,14 @@ async function rerankRewards(input, out, id) {
         dist.set(rank, (dist.get(rank) || 0) + p / songs.length);
       }
       const mean = (name, alternate) => songs.reduce((sum, d) => sum + (d[name] ?? d[alternate]), 0) / songs.length;
+      const expectedPoints = mean("expectedPoints", "points");
+      const expectedItems = mean("expectedItems", "items");
+      const expectedCp = mean("expectedCp", "cp");
       return { songs, deck: {
         ...out.results[i], ...rankSummary([...dist].sort((a, b) => b[0] - a[0])),
-        points: Math.round(mean("expectedPoints", "points")), items: Math.round(mean("expectedItems", "items")),
-        cp: Math.round(10 * mean("expectedCp", "cp")) / 10, cpPoints: mean("cpPoints"), score: mean("score"),
+        expectedPoints, expectedItems, expectedCp,
+        points: Math.round(expectedPoints), items: Math.round(expectedItems),
+        cp: Math.round(10 * expectedCp) / 10, cpPoints: mean("cpPoints"), score: mean("score"),
       } };
     }).sort((a, b) => cmp(a.deck, b.deck));
     return { results: results.map((r) => r.deck), songs: results[0].songs, replayedRewards };
@@ -609,36 +739,36 @@ async function rerankRewards(input, out, id) {
   return { results, songs, replayedRewards };
 }
 
-async function replayRewardTasks(tasks, cx, id) {
-  const cache = rewardRuns;
-  const keys = tasks.map(({ scoreId, power, perf, gekisou, samples }) => JSON.stringify([cx.key, scoreId, power, perf, gekisou, samples]));
-  const sims = keys.map((key) => {
-    const sim = cache.get(key);
-    if (sim) { cache.delete(key); cache.set(key, sim); }
-    return sim;
-  });
-  const missing = keys.map((_, i) => i).filter((i) => !sims[i]);
+async function replayTasks(tasks, cx, id, pool = null) {
+  const cache = replayRuns;
+  const keys = tasks.map(({ type, scoreId, power, perf, gekisou, samples }) =>
+    JSON.stringify([cx.key, type, scoreId, power, perf, gekisou, samples]));
+  const sims = keys.map((key) => recent(cache, key));
+  // Send identical jobs only once, but restore the caller's input order even after LRU eviction.
+  const missingByKey = new Map();
+  keys.forEach((key, i) => { if (!sims[i] && !missingByKey.has(key)) missingByKey.set(key, i); });
+  const missing = [...missingByKey.values()];
   if (!missing.length) return sims;
   let done = 0;
-  const report = () => self.postMessage({ type: "progress", id, stage: "rewards", done, total: missing.length });
+  const stage = tasks[0].type === "orderScores" ? "orders" : "rewards";
+  const report = () => {
+    if (id != null) self.postMessage({ type: "progress", id, stage, done, total: missing.length });
+  };
   const finish = (i, sim) => {
     sims[i] = sim;
-    if (sim) {
-      cache.set(keys[i], sim);
-      if (cache.size > REWARD_RUN_LIMIT) cache.delete(cache.keys().next().value);
-    }
+    if (usableReplay(sim)) remember(cache, keys[i], sim, REPLAY_RUN_LIMIT);
     done++;
     report();
   };
   report();
-  const helpers = helperPool(missing.length);
-  if (helpers) {
+  const helpers = pool || helperPool(missing.length);
+  if (helpers && missing.length > 1) {
     try {
       await helpers.run(missing.map((i) => tasks[i]), (j, sim) => finish(missing[j], sim), () => {});
     } catch (err) {
-      console.warn("replay rewards helpers failed", err);
+      console.warn("replay helpers failed", err);
     } finally {
-      helpers.close();
+      if (!pool) helpers.close();
     }
   }
   const left = missing.filter((i) => sims[i] === undefined);
@@ -646,21 +776,18 @@ async function replayRewardTasks(tasks, cx, id) {
     const s = await cx.session();
     for (const i of left) {
       const t = tasks[i];
-      finish(i, Simulate.rewardScores(s, t.scoreId, t.power, t.perf, t.gekisou, t.samples));
+      finish(i, t.type === "orderScores"
+        ? Simulate.orderScores(s, t.scoreId, t.power, t.perf, t.gekisou)
+        : Simulate.rewardScores(s, t.scoreId, t.power, t.perf, t.gekisou, t.samples));
     }
   }
-  return sims;
+  return sims.map((sim, i) => sim === undefined ? sims[missingByKey.get(keys[i])] : sim);
 }
 
 // Snap skill rates measured on the replay, "scoreId|gekisou" -> Map(Engine.snapSkillKey -> rate). Pairing keys do not
 // depend on the roster, so they stay valid until the data is reloaded.
 const snapRates = new Map();
-// With every song allowed, a search without snap skills ranks the songs, each with a rough snap skill estimate for its
-// best deck (Engine.roughSnapRate), and only those within SCORE_MARGIN of the best (at most SCORE_SONGS) are measured;
-// the other songs keep that search's estimate. Snap skills add 6–9% and the songs' best scores are often within 1%.
-const SCORE_SONGS = 10;
-const SCORE_MARGIN = 0.97;
-
+// Fast and standard preselect songs with a rough score. Precise measures all permitted songs directly.
 // The score objective's input with snap skill rates (Simulate.snapSkillRates on the charts Engine.scoreScope names), and
 // the songs left unmeasured. `every`: every song is played (a public room's random song), on one chart each. Progress
 // goes to the page as {type: "progress", id, stage: "rates", done, total}. `pool`: helpers (helperPool) to measure on, or
@@ -673,7 +800,8 @@ async function scoreInput(base, id, every, pool = null, allSongs = false) {
   const cx = gekisouCtx(base);
   const battle = cx.battle;
   const gk = multi && battle && battle.power ? Engine.battleRates(battle, Engine.gekisouRanks(multi), multi.justRate) : null;
-  if (!every && !allSongs && base.mode !== "challenge" && base.mode !== "try" && !(base.musicIds && base.musicIds.length)) {
+  const budget = Engine.searchBudget(base.searchMode);
+  if (Number.isFinite(budget.scoreSongs) && !every && !allSongs && base.mode !== "challenge" && base.mode !== "try" && !(base.musicIds && base.musicIds.length)) {
     const pre = Engine.search({ ...base, compareSongs: true, topK: 1 });
     if (pre.error || !pre.songs.length) return { input: base, approx: [] };
     // The live skill weights of the live played (with Gekisou, at its rank and Just rate).
@@ -681,23 +809,24 @@ async function scoreInput(base, id, every, pool = null, allSongs = false) {
     const rough = new Map(pre.songs.map((d) => [d, d.score * (1 + (Engine.roughSnapRate(master, d.members, d.snaps, d.chart.scoreId, sw) * d.accuracy) / d.scoreRate)]));
     const ranked = pre.songs.slice().sort((a, b) => rough.get(b) - rough.get(a));
     const top = rough.get(ranked[0]);
-    const picked = ranked.filter((d) => rough.get(d) >= top * SCORE_MARGIN).slice(0, SCORE_SONGS).map((d) => d.chart.musicId);
+    const picked = ranked.filter((d) => rough.get(d) >= top * budget.scoreFloor).slice(0, budget.scoreSongs).map((d) => d.chart.musicId);
     input = { ...base, musicIds: picked };
     approx = pre.songs.filter((d) => !picked.includes(d.chart.musicId));
   }
   const gkKey = gk ? cx.key + Engine.gekisouKey(gk) : "solo";
-  const scope = Engine.scoreScope(input, every ? (input.chartCandidateMargin || 0) : undefined);
+  const scope = Engine.scoreScope(input, every ? (input.chartCandidateMargin || 0) : budget.scoreChartMargin);
   const todo = scope.scoreIds.map((sid) => {
     const k = sid + "|" + gkKey;
     if (!snapRates.has(k)) snapRates.set(k, new Map());
     const have = snapRates.get(k);
     return { sid, have, pairs: scope.pairs.filter((p) => p.keys.some((k) => !have.has(k))) };
   });
-  const work = todo.filter((t) => t.pairs.length).map((t) => {
+  const charts = todo.filter((t) => t.pairs.length).map((t) => {
     const b = gk && battle.byScore.get(t.sid);
     const gekisou = gk ? Simulate.gekisouPlay(gk, b && b.percents, master.justTypes, b ? [b.seeds[0].seed] : [0]) : null;
     return { t, gekisou, jobs: Simulate.snapSkillJobs(master, t.pairs), done: 0 };
   });
+  const work = splitRateWork(charts, typeof Worker === "undefined" ? 1 : HELPERS);
   const total = work.reduce((a, w) => a + w.jobs.length, 0);
   let last = 0;
   const report = (w, n) => {
@@ -710,7 +839,7 @@ async function scoreInput(base, id, every, pool = null, allSongs = false) {
   };
   if (work.length) {
     const own = pool ? null : helperPool(work.length);
-    const helpers = pool || own;
+    const helpers = work.length > 1 ? pool || own : null;
     try {
       if (helpers) {
         await helpers.run(
@@ -727,7 +856,7 @@ async function scoreInput(base, id, every, pool = null, allSongs = false) {
     } finally {
       if (own) own.close();
     }
-    const left = work.filter((w) => w.t.pairs.some((p) => p.keys.some((k) => !w.t.have.has(k))));
+    const left = work.filter((w) => w.jobs.some((job) => job.keys.some((k) => !w.t.have.has(k))));
     if (left.length) {
       const s = await cx.session();
       for (const w of left) {
@@ -739,6 +868,45 @@ async function scoreInput(base, id, every, pool = null, allSongs = false) {
   return { input: { ...input, snapSkill: { byScore } }, approx };
 }
 
+// For a single song or a few charts there may be more helpers than charts. Balance the
+// large charts by whole bare-performer classes so measureSnapJobs still runs each bare
+// effect only once. Tiny batches cost more to initialise than to measure locally.
+function splitRateWork(charts, capacity) {
+  if (charts.length >= capacity || !charts.length) return charts;
+  const maxChunks = Math.ceil(capacity / charts.length);
+  return charts.flatMap((chart) => {
+    const count = Math.min(maxChunks, Math.floor(chart.jobs.length / 16));
+    if (count < 2) return [chart];
+    const buckets = new Map();
+    for (const job of chart.jobs) {
+      if (!buckets.has(job.without)) buckets.set(job.without, []);
+      buckets.get(job.without).push(job);
+    }
+    const chunks = Array.from({ length: Math.min(count, buckets.size) }, () => ({ ...chart, jobs: [] }));
+    for (const group of [...buckets.values()].sort((a, b) => b.length - a.length)) {
+      const lightest = chunks.reduce((a, b) => a.jobs.length <= b.jobs.length ? a : b);
+      lightest.jobs.push(...group);
+    }
+    return chunks;
+  });
+}
+
+// Don't start workers on a cache hit. A cold search can reuse each worker's WASM
+// session across preparation, snap rates and the final order or reward simulations.
+function lazyPool() {
+  if (typeof Worker === "undefined" || HELPERS < 2) return null;
+  let pool;
+  return {
+    run(tasks, ...args) {
+      if (!tasks.length) return;
+      if (pool === undefined) pool = helperPool(HELPERS);
+      if (!pool) throw new Error("no working helpers");
+      return pool.run(tasks, ...args);
+    },
+    close() { pool?.close(); },
+  };
+}
+
 // Helpers (simworker.js, a replay each) for snap skill rates and saved-deck simulations, a chart at a time each: the
 // cores but one, at most 6. helperPool(n) starts up to n of them; null without workers here (Node) or for fewer than two.
 const HELPERS = Math.max(1, Math.min(6, ((self.navigator && self.navigator.hardwareConcurrency) || 2) - 1));
@@ -747,8 +915,26 @@ function helperPool(n) {
   if (n < 2) return null;
   const helpers = [];
   const failedHelpers = new Set();
+  const pending = new Map();
+  const fail = (h, err) => {
+    if (failedHelpers.has(h)) return;
+    failedHelpers.add(h);
+    h.terminate();
+    const reject = pending.get(h);
+    if (reject) reject(err);
+  };
   try {
-    for (let i = 0; i < n; i++) helpers.push(new Worker("simworker.js"));
+    for (let i = 0; i < n; i++) {
+      const h = new Worker("simworker.js");
+      helpers.push(h);
+      // An idle worker can fail to load before its first task. Posting to it later
+      // silently does nothing, so keep the error handlers installed between batches.
+      h.onerror = (e) => {
+        e.preventDefault?.();
+        fail(h, new Error(e.message || "simworker.js failed"));
+      };
+      h.onmessageerror = () => fail(h, new Error("simworker.js message could not be read"));
+    }
   } catch (err) {
     for (const h of helpers) h.terminate();
     console.warn("no helpers", err);
@@ -767,21 +953,27 @@ function helperPool(n) {
           const k = next++;
           try {
             const out = await new Promise((resolve, reject) => {
+              pending.set(h, reject);
               h.onmessage = (e) => {
                 const m = e.data;
-                if (m.type === "progress") onProgress(k, m.done);
-                else if (m.type === "done") resolve(m.out);
-                else reject(new Error(m.message));
+                try {
+                  if (m.type === "progress") onProgress(k, m.done);
+                  else if (m.type === "done") resolve(m.out);
+                  else reject(new Error(m.message));
+                } catch (err) {
+                  reject(err);
+                }
               };
-              h.onerror = (e) => reject(new Error(e.message || "simworker.js failed"));
               h.postMessage({ ...tasks[k], replay });
             });
             onDone(k, out);
           } catch (err) {
             failed = true;
-            failedHelpers.add(h);
-            h.terminate();
+            fail(h, err);
             throw err;
+          } finally {
+            pending.delete(h);
+            h.onmessage = null;
           }
         }
       }));
@@ -798,22 +990,13 @@ function helperPool(n) {
 // Saved decks for a public room (激奏 公開房). Its song is drawn at random, and the deck can still be switched for about
 // 10 s after the draw: enough to pick a saved deck, not to build one (the game saves 50 decks, and a card may be in
 // several). So one deck is found per Gekisou range type (Engine.gekisouSongGroups: all COMBO, all LUCK, all JUST, mixed)
-// by the mean over that type's songs: the search's best decks within SAVED_MARGIN of its best estimate (at most
-// SAVED_POOL) are simulated on every song of the type and ranked by the simulated mean. For comparison, each song's own
-// candidates and the best deck for every song alike are simulated too, including their nearby chart choices.
-const SAVED_POOL = 8;
-const SAVED_MARGIN = 0.95;
-const SAVED_CHART_MARGIN = 0.10;
-// Runs per deck and chart (Simulate.meanScore): five put every member at every position once. A chart with a LUCK range
-// plays a new seed each run, the same seeds for every deck: one deck varies 10% from seed to seed but two decks' paired
-// difference 0.3%, so RANK_RUNS rank them, and the scores shown take SHOW_RUNS (±3% on one song).
-const RANK_RUNS = 5;
-const SHOW_RUNS = 10;
+// by the mean over that type's songs. The budget limits the number of close contenders and nearby difficulties.
+// Each song's own candidates and the universal formation are compared on identical samples.
+// On LUCK songs, ranking uses a prefix of the displayed seeds, shared by every formation.
 // Exact replay samples shared by ranking, comparisons and subsequent calculations. The init message clears them
 // when the master/replay changes; keys include the play assumptions, power and every performer effect. Bounded LRU.
 const savedSamples = new Map();
 const SAVED_SAMPLE_LIMIT = 4096;
-const savedResults = new Map(); // last four complete, successfully simulated calculations
 
 // 激奏舞台 also pays event pt, items and CP by the room's rank, as a normal multiplayer live (results/IMG_0153): the
 // expected payoff of `deck` at the boosts set, from its replay outcomes on each selected chart. The opponents
@@ -822,7 +1005,7 @@ function arenaEventPay(input, deck, selected) {
   const b = Engine.deckEventBonus(master, input.event, input.player, deck.members, deck.snaps, input.now);
   if (!b || !selected.length) return null;
   const pin = { ...input, objective: "points" };
-  const pays = selected.map(({ d, pay, samples }) => Engine.rewardModel(pin, d.chart)(samples || [pay.score], b.point, b.item));
+  const pays = selected.map(({ d, pay, samples }) => Engine.rewardModel(pin, d.chart, d.breakLimit)(samples || [pay.score], b.point, b.item, d.greatScale));
   const mean = (f) => pays.reduce((a, x) => a + f(x), 0) / pays.length;
   const dist = new Map();
   for (const x of pays) for (const [r, p] of x.rankDist) dist.set(r, (dist.get(r) || 0) + p / pays.length);
@@ -835,24 +1018,18 @@ function arenaEventPay(input, deck, selected) {
 async function savedDecks(msg) {
   let helpers = null;
   try {
+    const budget = Engine.searchBudget(msg.input.searchMode);
     const t0 = Date.now();
-    // Key the clock by playable chart IDs, rather than by the click's timestamp: a newly released song invalidates
-    // the result immediately, while identical settings can reuse it. All other data are fixed until init clears us.
-    let settings = { ...msg.input, master, now: new Date(msg.now) };
-    if (settings.arena) settings = Engine.arenaInput(settings);
-    const available = !settings.arena && battle && battle.power ? new Map([...perPower, ...[...battle.byScore.keys()].map((sid) => [sid, 1])]) : perPower;
-    const chartIds = Engine.charts(master, available, settings).map((c) => c.scoreId);
-    const resultKey = JSON.stringify([msg.eventId, msg.input, chartIds]);
-    const cached = savedResults.get(resultKey);
+    const cache = savedResults;
+    const key = resultKey(msg);
+    const cached = recent(cache, key);
     if (cached) {
-      savedResults.delete(resultKey);
-      savedResults.set(resultKey, cached);
       self.postMessage({ ...cached, id: msg.id, stats: { ms: Date.now() - t0, runs: 0, cached: true } });
       return;
     }
-    helpers = replay ? helperPool(HELPERS) : null;
+    helpers = replay ? lazyPool() : null;
     let input = await engineInput(msg, helpers);
-    input = { ...input, multi: { ...input.multi, pickSong: false }, chartCandidateMargin: SAVED_CHART_MARGIN };
+    input = { ...input, multi: { ...input.multi, pickSong: false }, chartCandidateMargin: budget.chartMargin };
     const cx = gekisouCtx(input);
     const gb = cx.battle;
     const scoreMode = input.objective === "score";
@@ -875,9 +1052,10 @@ async function savedDecks(msg) {
     progress("search", 0, groups.length + 2);
     const allIds = groups.flatMap((g) => g.musicIds);
     const queries = [
-      ...groups.map((g) => ({ musicIds: g.musicIds, compareSongs: false, topK: SAVED_POOL })),
+      ...groups.map((g) => ({ musicIds: g.musicIds, compareSongs: false, topK: budget.savedPool,
+        compareSnapAlternative: !scoreMode && !!replay && input.accuracy?.perfectRate < 1 })),
       { musicIds: allIds, compareSongs: false, topK: 1 },
-      { musicIds: allIds, multi: { ...input.multi, pickSong: true }, compareSongs: true, topK: 1, songTopK: SAVED_POOL },
+      { musicIds: allIds, multi: { ...input.multi, pickSong: true }, compareSongs: true, songsOnly: true, topK: 1, songTopK: budget.savedPool },
     ];
     const searched = new Array(queries.length);
     let searchedCount = 0;
@@ -908,7 +1086,8 @@ async function savedDecks(msg) {
       const out = searched[i];
       if (out.error || !out.results.length) return { ...g, error: out.error || "no-results", pool: [] };
       const top = out.results[0].score;
-      const pool = out.results.map((deck, k) => ({ deck, perSong: out.perSong[k] })).filter((x) => x.deck.score >= top * SAVED_MARGIN);
+      const pool = out.results.map((deck, k) => ({ deck, perSong: out.perSong[k] })).filter((x) => x.deck.score >= top * budget.savedFloor);
+      if (out.snapAlternative?.deck.score >= top * budget.savedFloor) pool.push(out.snapAlternative);
       return { ...g, pool, gekisou: out.gekisou };
     });
     const allOut = searched[groups.length];
@@ -921,7 +1100,7 @@ async function savedDecks(msg) {
     }
     for (const [id, list] of bestBySong) {
       const top = Math.max(...list.map((d) => d.score));
-      bestBySong.set(id, list.filter((d) => d.score >= top * SAVED_MARGIN));
+      bestBySong.set(id, list.filter((d) => d.score >= top * budget.savedFloor));
     }
     const gkOut = allOut.gekisou || (pools.find((p) => p.gekisou) || {}).gekisou || null;
 
@@ -949,7 +1128,7 @@ async function savedDecks(msg) {
     const luckOf = (sid) => !!(gb.byScore.get(sid) || {}).luck;
     const seedsOf = (sid) => {
       const b = gb.byScore.get(sid);
-      return !b ? [0] : b.luck ? Simulate.luckSeeds(b.replaySeeds, SHOW_RUNS) : [b.seeds[0].seed];
+      return !b ? [0] : b.luck ? Simulate.luckSeeds(b.replaySeeds, budget.showRuns) : [b.seeds[0].seed];
     };
     const perfOf = (d) => Simulate.performers(
       master,
@@ -958,7 +1137,7 @@ async function savedDecks(msg) {
     );
     let runs = 0;
     let runsTotal = 0;
-    // Individual runs of per-song decks, reqs [{d, n}]: over `n` runs (5 off LUCK charts), reusing cached prefixes.
+    // Individual runs of per-song decks, reqs [{d, n}]: over `n` runs (no extra seeds off LUCK charts), reusing cached prefixes.
     // On the helpers one task per chart and JUST profile, else here.
     const simulateAll = async (reqs) => {
       runsTotal += reqs.reduce((n, r) => n + runsFor(r.d.chart.scoreId, r.n), 0);
@@ -1040,12 +1219,10 @@ async function savedDecks(msg) {
     const valueOf = (d, samples) => {
       const score = samples.reduce((sum, x) => sum + x, 0) / samples.length;
       if (scoreMode) return { value: score * d.accuracy, score };
-      const sid = d.chart.scoreId;
-      if (!models.has(sid)) models.set(sid, Engine.rewardModel(input, d.chart));
-      const p = models.get(sid)(samples, d.pointBonus, d.itemBonus);
+      const p = deckRewards(models, input, d)(samples, d.pointBonus, d.itemBonus, d.greatScale);
       return { value: p.sc, score, samples, points: p.points, items: p.items, cp: p.cp, rankDist: p.rankDist };
     };
-    const runsFor = (sid, n) => (luckOf(sid) ? n : RANK_RUNS);
+    const runsFor = (sid, n) => (luckOf(sid) ? n : budget.rankRuns);
     // Without the replay: the search's estimate (all Perfect for `score`).
     const estOf = (d) => ({ value: d.score, score: d.estScore / (d.accuracy || 1), points: d.points, items: d.items, cp: d.cp });
     const choices = (d) => d.chartCandidates || [d];
@@ -1064,7 +1241,7 @@ async function savedDecks(msg) {
 
     // Rank each group's pool by the simulated mean over the group's songs (the estimate without the replay).
     const live = pools.filter((p) => p.pool.length);
-    const first = await rankChoices(live.flatMap((p) => p.pool.flatMap((x) => x.perSong.map(choices))), RANK_RUNS);
+    const first = await rankChoices(live.flatMap((p) => p.pool.flatMap((x) => x.perSong.map(choices))), budget.rankRuns);
     let q = 0;
     for (const p of live) {
       for (const x of p.pool) {
@@ -1073,7 +1250,7 @@ async function savedDecks(msg) {
       }
       p.order = p.pool.slice().sort((a, b) => b.mean - a.mean);
     }
-    // Then on SHOW_RUNS: the winners, each song's own best deck and one deck for every song, on the same seeds.
+    // Then on budget.showRuns: the winners, each song's own best deck and one deck for every song, on the same seeds.
     const allPer = allOut.results && allOut.results.length ? allOut.perSong[0] : [];
     const allBySong = new Map(allPer.map((d) => [d.chart.musicId, d]));
     const winningSongs = live.flatMap((p) => p.order[0].perSong);
@@ -1084,7 +1261,7 @@ async function savedDecks(msg) {
     ].filter(Boolean).flatMap(choices));
     const second = await rankChoices([
       ...winningSongs.map(choices), ...bestLists, ...allPer.map(choices),
-    ], SHOW_RUNS);
+    ], budget.showRuns);
     q = 0;
     const outGroups = pools.map((p) => {
       if (!p.pool.length) return { type: p.type, musicIds: p.musicIds, error: p.error };
@@ -1123,11 +1300,10 @@ async function savedDecks(msg) {
     }
     const result = {
       type: "saved", id: msg.id, groups: outGroups, songs, all, gekisou: gkOut, simulated: !!sim, snapSkills: !!input.snapSkill, snapError,
-      runs: { rank: RANK_RUNS, show: SHOW_RUNS }, stats: { ms: Date.now() - t0, runs },
+      runs: { rank: budget.rankRuns, show: budget.showRuns }, stats: { ms: Date.now() - t0, runs },
     };
     if (sim && !snapError && !input.prepareFailed && pools.every((p) => !p.error)) {
-      savedResults.set(resultKey, result);
-      if (savedResults.size > 4) savedResults.delete(savedResults.keys().next().value);
+      remember(cache, key, result, RESULT_LIMIT);
     }
     self.postMessage(result);
   } catch (err) {
@@ -1142,10 +1318,18 @@ async function savedDecks(msg) {
 // ({missions}, 激奏舞台) with the day's missions on charts measured for them.
 async function simulate(msg) {
   try {
-    const out = [];
-    for (const d of msg.decks) {
+    const out = new Array(msg.decks.length);
+    const groups = new Map();
+    msg.decks.forEach((d, i) => {
       const cx = gekisouCtx(d);
-      out.push(simulateDeck(await cx.session(), d.scoreId, d.power, d.members, d.snaps, d.gekisou, cx.battle, d.rankModel));
+      if (!groups.has(cx.key)) groups.set(cx.key, { cx, tasks: [], indices: [] });
+      const group = groups.get(cx.key);
+      group.tasks.push(orderTask(cx, d));
+      group.indices.push(i);
+    });
+    for (const { cx, tasks, indices } of groups.values()) {
+      const sims = await replayTasks(tasks, cx);
+      indices.forEach((index, i) => { out[index] = sims[i]; });
     }
     self.postMessage({ type: "sim", id: msg.id, out });
   } catch (err) {

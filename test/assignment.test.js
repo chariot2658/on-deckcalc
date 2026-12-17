@@ -1,0 +1,153 @@
+// Exhaustive oracle for the five-slot snap DP, including empty slots, tied rows and COMBO restrictions.
+// This suite needs neither game data nor a replay engine.
+const assert = require("node:assert/strict");
+const { bestAssignment, bestAssignmentK, assignmentBoundK, snapStates } = require("../search/assignment.js");
+let seed = 0x357519;
+const rand = (n) => {
+  seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+  return Math.floor(n * seed / 2 ** 32);
+};
+let visited = 0;
+const matrix = (n, f) => Array.from({ length: 5 }, (_, i) => Array.from({ length: n }, (_, j) => f(i, j)));
+
+function enumerate(n, fn) {
+  const pick = Array(5);
+  function go(i, used) {
+    if (i === 5) { visited++; fn(pick, used); return; }
+    for (let j = -1; j < n; j++) {
+      const bit = j < 0 ? 0 : 1 << j;
+      if (used & bit) continue;
+      pick[i] = j;
+      go(i + 1, used | bit);
+    }
+  }
+  go(0, 0);
+}
+
+const dominates = (a, b) => a.every((x, i) => x >= b[i]);
+const summary = (front) => front.map((a) => a.join(",")).sort();
+for (let t = 0; t < 60; t++) {
+  const n = t % 10;
+  const W = matrix(n, () => rand(23) - 8);
+  const mk = matrix(n, () => t % 13 === 0 ? 0 : rand(2));
+  const best = Array(6).fill(-Infinity);
+  const constrained = Array(6).fill(-Infinity);
+  const G = matrix(n, () => rand(8));
+  const X = t % 3 === 0 ? null : matrix(n, () => rand(9) - 3);
+  const pt = Array.from({ length: n }, () => t % 4 ? 0 : rand(3));
+  const it = Array.from({ length: n }, () => t % 2 ? 0 : rand(5));
+  const fixed = t % 3 === 1 && n ? {
+    special: G[0].map((_, j) => j < 2),
+    required: G[0].map((_, j) => j === 0),
+    allowed: matrix(n, (i, j) => j > 1 || i === 2 || rand(2)),
+  } : null;
+  const score = (pick) => {
+    const v = [0, 0, 0, 0];
+    for (let i = 0; i < 5; i++) {
+      const j = pick[i];
+      if (j === -1) continue;
+      v[0] += G[i][j];
+      if (X) v[1] += X[i][j];
+      v[2] += pt[j];
+      v[3] += it[j];
+    }
+    return v;
+  };
+  let front = [];
+  enumerate(n, (pick, used) => {
+    let weight = 0, k = 0;
+    for (let i = 0; i < 5; i++) if (pick[i] >= 0) {
+      weight += W[i][pick[i]];
+      k += mk[i][pick[i]];
+    }
+    best[k] = Math.max(best[k], weight);
+    if (fixed && (!(used & 1) || pick.some((j, i) => j >= 0 && !fixed.allowed[i][j]))) return;
+    constrained[k] = Math.max(constrained[k], weight);
+    const v = score(pick);
+    if (front.some((a) => dominates(a, v))) return;
+    front = front.filter((a) => !dominates(v, a));
+    front.push(v);
+  });
+  assert.equal(bestAssignment(W, n), Math.max(...best));
+  for (const [k, value] of best.entries()) {
+    assert.equal(bestAssignmentK(W, n, mk, k), value);
+    assert.ok(assignmentBoundK(W, n, mk, k) >= value, "a feasible assignment exceeds the upper bound");
+  }
+  if (fixed) {
+    assert.equal(bestAssignment(W, n, fixed), Math.max(...constrained));
+    for (const [k, value] of constrained.entries()) {
+      assert.equal(bestAssignmentK(W, n, mk, k, fixed), value);
+      assert.ok(assignmentBoundK(W, n, mk, k, fixed) >= value);
+    }
+  }
+  const cache = new WeakMap();
+  const run = () => snapStates(G, pt, it, n, X, cache, null, fixed);
+  const states = run();
+  assert.deepEqual(run(), states, "cached front and tie order");
+  const actual = states.map((st) => {
+    const pick = Array(5).fill(-1);
+    for (let p = st.pick; p; p = p.prev) {
+      assert.equal(pick[p.i], -1);
+      assert.ok(!pick.includes(p.j));
+      if (fixed) assert.ok(fixed.allowed[p.i][p.j]);
+      pick[p.i] = p.j;
+    }
+    if (fixed) assert.ok(pick.includes(0));
+    assert.deepEqual(score(pick), [st.power, st.x, st.pt, st.it]);
+    return score(pick);
+  });
+  assert.deepEqual(summary(actual), summary(front), "all and only non-dominated assignments remain");
+}
+// Check the exact representative for each tied (power, x) pair. At most
+// five columns means no column can be pruned by five better substitutes.
+// Enumerate complete placements, first by final mask, then without using
+// the last snap, then by ascending prior mask. No partial fronts or DP.
+for (let t = 0; t < 40; t++) {
+  const n = 5, zero = Array(n).fill(0);
+  const G = matrix(n, () => t ? rand(4) : 1);
+  const X = matrix(n, () => t ? rand(5) - 1 : 1);
+  const special = zero.map((_, j) => t % 3 === 1 && (j === 0 || j === 4));
+  const allowed = matrix(n, (i, j) => !special[j] || rand(2));
+  const fixed = t % 3 === 1 ? { special, required: special, allowed } : null;
+  const all = [];
+  function place(j, mask, power, x, path) {
+    if (j < 0) {
+      if (!mask) all.push([power, x, path]);
+      return;
+    }
+    if (!special[j]) place(j - 1, mask, power, x, path);
+    for (let i = 4; i >= 0; i--) {
+      if ((mask & (1 << i)) && allowed[i][j]) {
+        place(j - 1, mask ^ (1 << i), power + G[i][j], x + X[i][j], path + i + j);
+      }
+    }
+  }
+  for (let mask = 0; mask < 32; mask++) place(n - 1, mask, 0, 0, "");
+  all.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
+  const expected = [];
+  for (const a of all) if (!expected.length || a[1] > expected.at(-1)[1]) expected.push(a);
+  const actual = snapStates(G, zero, zero, n, X, null, null, fixed).map((st) => {
+    let path = "";
+    for (let p = st.pick; p; p = p.prev) path += String(p.i) + p.j;
+    return [st.power, st.x, path];
+  });
+  assert.deepEqual(actual, expected, "stable picks at ties, case " + t);
+}
+
+// Two weak required snaps share a single host, until another slot opens up.
+{
+  const weights = matrix(8, (i, j) => j < 6 ? 10 : -5);
+  const mk = matrix(8, (i, j) => Number(j === 7));
+  const required = weights[0].map((_, j) => j >= 6);
+  const fixed = { required, special: required, allowed: matrix(8, (i, j) => j < 6 || i === 0) };
+  assert.equal(bestAssignment(weights, 8, fixed), -Infinity);
+  fixed.allowed[2][7] = true;
+  assert.equal(bestAssignment(weights, 8, fixed), 20);
+  assert.equal(bestAssignmentK(weights, 8, mk, 0, fixed), -Infinity);
+  assert.equal(bestAssignmentK(weights, 8, mk, 1, fixed), 20);
+  assert.ok(assignmentBoundK(weights, 8, mk, 1, fixed) >= 20);
+}
+const none = matrix(1, () => 0);
+assert.deepEqual(snapStates(none, [0], [0], 1, null, null, null,
+  { special: [true], required: [true], allowed: none }), [], "an unusable required snap makes a branch infeasible");
+console.log(visited, "snap assignments: marked counts, admissible bounds, restrictions and Pareto fronts OK");

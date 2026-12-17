@@ -3,6 +3,7 @@
 //   {type: "mean", scoreId, gekisou, items: [{power, perf, seeds, total, from}]}: Simulate.meanScore of each -> [mean]
 //     (gekisou: Simulate.gekisouPlay, with justBoost for a deck with Just windows)
 //   {type: "samples", ...same as mean}: individual run scores of each -> [[score]]
+//   {type: "orderScores", scoreId, power, perf, gekisou}: 120 order scores with the LUCK mean shift
 //   {type: "rewardScores", scoreId, power, perf, gekisou}: the full outcomes of one candidate for settlement
 //   {type: "combo", scoreId, ctx, bt: {rank, justRate}, keys, entry}: COMBO count-up shares (Simulate.comboBoostsWith)
 //   {type: "search", master: {raw, lang}, input}: one complete Engine.search (no song splitting)
@@ -10,7 +11,7 @@
 //   {type: "comboRank", scoreId, ctx, pool}: what ranks a chart's COMBO ranges by mission pt (Simulate.comboRankChart)
 // A task with `patch` (Simulate.patchDeck: 激奏舞台's missions) plays on a replay of the patched deck data.
 // Replies {type: "done", out}, {type: "progress", done} (jobs or runs) meanwhile, or {type: "error", message}.
-importScripts("engine.js", "charts.js", "simulate.js");
+importScripts("core/power.js", "core/gekisou.js", "core/accuracy.js", "search/assignment.js", "search/budget.js", "search/protection.js", "search/sets.js", "search/room.js", "search/score.js", "search/skip.js", "search/trial.js", "engine.js", "charts.js", "simulate.js");
 
 const sessions = new Map(); // the patch's missions ("" without) -> Promise of a ReplaySession
 let master = null; // lazily indexed for whole-scope searches
@@ -41,15 +42,17 @@ self.onmessage = async (e) => {
     if (msg.type === "rates") {
       const out = Simulate.measureSnapJobs(s, msg.scoreId, msg.jobs, msg.gekisou, progress);
       self.postMessage({ type: "done", out: [...out] });
-    } else if (msg.type === "mean" || msg.type === "samples" || msg.type === "rewardScores") {
+    } else if (msg.type === "mean" || msg.type === "samples" || msg.type === "rewardScores" || msg.type === "orderScores") {
       const g = msg.gekisou;
       const key = sk + "|" + msg.scoreId + "|" + (g ? g.ranks.join(",") + ":" + g.justRate + (g.mean ? ":" + JSON.stringify(g.mean) : "") + (g.justBoost ? ":" + JSON.stringify(g.justBoost) : "") +
         (g.rankModel ? ":" + JSON.stringify([g.rankModel.players, g.rankModel.ranges]) : "") : "");
       const cachedRun = runners.get(key);
       const run = typeof cachedRun === "function" ? cachedRun : Simulate.chartRunner(s, msg.scoreId, g);
       if (run !== cachedRun) runners.set(key, run);
-      if (msg.type === "rewardScores") {
-        const out = Simulate.rewardScores(s, msg.scoreId, msg.power, msg.perf, g, msg.samples, run);
+      if (msg.type === "rewardScores" || msg.type === "orderScores") {
+        const out = msg.type === "orderScores"
+          ? Simulate.orderScores(s, msg.scoreId, msg.power, msg.perf, g, run)
+          : Simulate.rewardScores(s, msg.scoreId, msg.power, msg.perf, g, msg.samples, run);
         self.postMessage({ type: "done", out });
         return;
       }
@@ -69,6 +72,7 @@ self.onmessage = async (e) => {
     }
   } catch (err) {
     sessions.clear();
+    runners.clear();
     self.postMessage({ type: "error", message: String((err && err.message) || err) });
   }
 };

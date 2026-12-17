@@ -3,7 +3,7 @@
 // replay simulation, the room rank of results/IMG_0030–31, public rooms (one deck for every song in points and in the
 // score objective against brute forces, the Gekisou range types of saved decks) and Simulate.meanScore.
 // The simulation part needs ../data/replay (node test/fetch-replay.js) and is skipped without it.
-// Run: node test/gekisou.test.js [--replay-only (skip the two exhaustive search sections)]
+// Run: node test/gekisou.test.js [--replay-only (skip the three exhaustive search sections)]
 const fs = require("fs");
 const path = require("path");
 const loadMusicData = require("./music-data.js");
@@ -21,6 +21,9 @@ const perPower = E.perPowerFromMusicData(md);
 const sw = E.skillWeightsFromMusicData(md);
 const battle = E.battleFromMusicData(md);
 const P = battle.power;
+assert.equal(E.scoreRankOf([], 100), 0);
+assert.equal(E.scoreRankOf([[2, 0], [3, 0], [4, 200]], 0), 3);
+assert.equal(E.scoreRankOf([[2, 0], [3, 0], [4, 200]], 200), 4);
 const roster = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "presets", "my-roster.json"), "utf8"));
 const event = m.events.get(1);
 
@@ -75,31 +78,69 @@ if (!process.argv.includes("--replay-only")) {
     if (!songs.has(c.musicId)) songs.set(c.musicId, []);
     songs.get(c.musicId).push(c);
   }
-  const music = new Map([...songs.keys()].map((id) => [id, E.musicView(m, id)]));
-  const rankAt = (c, power, others) =>
-    E.scoreRankOf(c.battle.map(([r, b]) => [Math.max(r, 2), Math.max(0, E.battleRequiredScore(b, 5) - others)]), power * c.perPower);
-  const rankOn = (list, power) => Math.max(0, ...list.map((c) => rankAt(c, power, multi.othersScore)));
-  const value = (sum, points, rank) => E.eventPoints(points, rate, pay.points.get(rank) || 0) * 1e6 + E.eventItems(pay.items.get(rank) || 0, sum.it, rate);
+  const auto = { players: 5, auto: true };
+  const levels = E.opponentLevels(auto);
+  assert.strictEqual(levels.length, 10);
+  assert.ok(Math.abs(levels.reduce((a, [, w]) => a + w, 0) - 1) < 1e-12 && levels[0][0] > 4 * 1e6 && levels[9][0] < 4 * 2e7);
+  // Build the opponent-dependent thresholds once. Still settle every
+  // chart separately for a known room and all ten unknown-room levels.
+  const thresholds = (c, others) => c.battle.map(([r, b]) =>
+    [Math.max(r, 2), Math.max(0, E.battleRequiredScore(b, 5) - others)]);
+  const tracks = [...songs].map(([id, charts]) => ({
+    music: E.musicView(m, id),
+    charts: charts.map((c) => ({
+      rate: c.perPower,
+      known: thresholds(c, multi.othersScore),
+      unknown: levels.map(([others]) => thresholds(c, others)),
+    })),
+  }));
+  const value = (pt, it, rank) => E.eventPoints(pt, rate, pay.points.get(rank) || 0) * 1e6 +
+    E.eventItems(pay.items.get(rank) || 0, it, rate);
   // Snap placements: each snap in one slot or unused.
   const places = [];
   for (let a = -1; a < 5; a++) for (let b = -1; b < 5; b++) if (a < 0 || a !== b) places.push([a, b]);
-  // The best mean over the songs of songValue(list, power, pt, it) by brute force.
-  const bruteForce = (songValue) => {
-    let best = -Infinity;
+  // One exhaustive walk for both objectives. E.deckPower and E.scoreRankOf
+  // are the independent references for the optimised search and rank index.
+  const bruteForce = () => {
+    let best = -Infinity, bestAuto = -Infinity, tested = 0;
+    const empty = Array(5).fill(null);
     const pick = (from, acc) => {
       if (acc.length === 5) {
         for (let L = 0; L < 5; L++) {
           const order = acc.slice();
           [order[L], order[2]] = [order[2], order[L]];
+          // Snap power is independent of the song. Measure it using the
+          // reference routine without music, then check the split again
+          // directly on a rotating song for every placement.
+          const emptyPower = E.deckPower(m, order, empty, null, ctx);
+          const base = tracks.map((t) => E.deckPower(m, order, empty, t.music, ctx));
           for (const [a, b] of places) {
-            const sn = [null, null, null, null, null];
+            const sn = empty.slice();
             if (a >= 0) sn[a] = sv[0];
             if (b >= 0) sn[b] = sv[1];
             const pt = order.reduce((x, v) => x + ctx.memberBonus.get(v).point, 0) + sn.reduce((x, s) => x + (s ? ctx.snapBonus.get(s).point : 0), 0);
             const it = order.reduce((x, v) => x + ctx.memberBonus.get(v).item, 0) + sn.reduce((x, s) => x + (s ? ctx.snapBonus.get(s).item : 0), 0);
-            let sum = 0;
-            for (const [id, list] of songs) sum += songValue(list, E.deckPower(m, order, sn, music.get(id), ctx), pt, it);
+            const reward = Array.from({ length: 8 }, (_, rank) => value(pt, it, rank));
+            let sum = 0, sumAuto = 0;
+            const extra = E.deckPower(m, order, sn, null, ctx) - emptyPower;
+            const check = (tested / tracks.length) % tracks.length;
+            assert.equal(base[check] + extra, E.deckPower(m, order, sn, tracks[check].music, ctx));
+            for (let i = 0; i < tracks.length; i++) {
+              const track = tracks[i], power = base[i] + extra;
+              let rank = 0, expected = -Infinity;
+              for (const c of track.charts) {
+                const score = power * c.rate;
+                rank = Math.max(rank, E.scoreRankOf(c.known, score));
+                let mean = 0;
+                for (let k = 0; k < levels.length; k++) mean += levels[k][1] * reward[E.scoreRankOf(c.unknown[k], score)];
+                if (mean > expected) expected = mean;
+              }
+              sum += reward[rank];
+              sumAuto += expected;
+              tested++;
+            }
             best = Math.max(best, sum / songs.size);
+            bestAuto = Math.max(bestAuto, sumAuto / songs.size);
           }
         }
         return;
@@ -110,9 +151,11 @@ if (!process.argv.includes("--replay-only")) {
       }
     };
     pick(0, []);
-    return best;
+    assert.ok(tested > 0);
+    console.log(tested, "team/song combinations evaluated for both room models");
+    return { best, bestAuto };
   };
-  const best = bruteForce((list, power, pt, it) => value({ it }, pt, rankOn(list, power)));
+  const { best, bestAuto } = bruteForce();
   const top = out.results[0];
   console.log(`random song: ${out.stats.songs} songs, best mean ${(top.score / 1e6).toFixed(2)} pt (brute force ${(best / 1e6).toFixed(2)}),`,
     `ranks ${top.rankDist.map((x) => `${x.rankName} ${Math.round(x.p * 100)}%`).join(" ")}`);
@@ -133,13 +176,7 @@ if (!process.argv.includes("--replay-only")) {
 
   // The others unknown (multi.auto): each song on one chart, the payoff averaged over the levels of the others' total
   // (Engine.opponentLevels, log-uniform). The search's mean matches the brute force; roomPayoff agrees per song.
-  const auto = { players: 5, auto: true };
-  const levels = E.opponentLevels(auto);
-  assert.strictEqual(levels.length, 10);
-  assert.ok(Math.abs(levels.reduce((a, [, w]) => a + w, 0) - 1) < 1e-12 && levels[0][0] > 4 * 1e6 && levels[9][0] < 4 * 2e7);
   const autoOut = E.search({ ...base, multi: auto });
-  const bestAuto = bruteForce((list, power, pt, it) =>
-    Math.max(...list.map((c) => levels.reduce((a, [others, w]) => a + w * value({ it }, pt, rankAt(c, power, others)), 0))));
   const ta = autoOut.results[0];
   console.log(`random song, others unknown: best mean ${(ta.score / 1e6).toFixed(2)} pt (brute force ${(bestAuto / 1e6).toFixed(2)}),`,
     `ranks ${ta.rankDist.map((x) => `${x.rankName} ${Math.round(x.p * 100)}%`).join(" ")}`);
@@ -192,9 +229,9 @@ if (!process.argv.includes("--replay-only")) {
   const sv = two.map((o) => E.snapView(m, o));
   const ctx = E.makeContext(m, roster.player, null, mv, sv, "normal");
   const charts = songIds.map((id) => E.charts(m, bt.perPower, { musicIds: [id], difficulties: ["expert"], maxLevel: 40, now: input.now })[0]);
-  const valueOf = (order, sn, selected = charts) => {
+  const valueOf = (order, sn) => {
     let sum = 0;
-    for (const c of selected) {
+    for (const [index, c] of charts.entries()) {
       let r = c.perPower;
       order.forEach((v, i) => {
         r += E.liveSkillRate(m, [v], c.scoreId, swG) + E.gekisouSkillRate(m, battle, bt, v, c.scoreId, null);
@@ -202,9 +239,11 @@ if (!process.argv.includes("--replay-only")) {
           r += x * (kind === "rush" ? 1 + E.luckGaugeBoost(m, battle, bt, order, c.scoreId) : 1);
         }
       });
-      sum += E.deckPower(m, order, sn, E.musicView(m, c.musicId), ctx) * r;
+      const score = E.deckPower(m, order, sn, E.musicView(m, c.musicId), ctx) * r;
+      bestByChart[index] = Math.max(bestByChart[index], score);
+      sum += score;
     }
-    return sum / selected.length;
+    return sum / charts.length;
   };
   const places = [];
   for (let a = -1; a < 5; a++) for (let b = -1; b < 5; b++) if (a < 0 || a !== b) places.push([a, b]);
@@ -220,7 +259,6 @@ if (!process.argv.includes("--replay-only")) {
           if (a >= 0) sn[a] = sv[0];
           if (b >= 0) sn[b] = sv[1];
           best = Math.max(best, valueOf(order, sn));
-          charts.forEach((c, i) => { bestByChart[i] = Math.max(bestByChart[i], valueOf(order, sn, [c])); });
         }
       }
       return;
@@ -283,21 +321,23 @@ if (!process.argv.includes("--replay-only")) {
     if (!memo.has(k)) memo.set(k, f());
     return memo.get(k);
   };
-  const valueOf = (order, sn, selected) => {
+  const valueOf = (order, sn) => {
     const prof = E.deckJustProfile(m, order, sn);
     const b = btOf(prof);
     const pk = prof ? prof.key : "";
     const swP = { kinds: battle.kinds, byScore: b.weights };
     let sum = 0;
-    for (const c of selected) {
+    for (const [index, c] of charts.entries()) {
       let r = b.perPower.get(c.scoreId);
       order.forEach((v, i) => {
         r += cached(`m${v.id}|${c.scoreId}|${pk}`, () => E.liveSkillRate(m, [v], c.scoreId, swP) + E.gekisouSkillRate(m, battle, b, v, c.scoreId, null));
         if (sn[i]) r += cached(`s${v.id}|${sn[i].id}|${c.scoreId}|${pk}`, () => E.gekisouSupportRate(m, battle, b, v, sn[i], c.scoreId, null));
       });
-      sum += E.deckPower(m, order, sn, E.musicView(m, c.musicId), ctx) * r;
+      const score = E.deckPower(m, order, sn, E.musicView(m, c.musicId), ctx) * r;
+      bestByChart[index] = Math.max(bestByChart[index], score);
+      sum += score;
     }
-    return sum / selected.length;
+    return sum / charts.length;
   };
   // Every placement of the four snaps (each in one slot or left out).
   const places = [];
@@ -320,8 +360,7 @@ if (!process.argv.includes("--replay-only")) {
         const order = acc.slice();
         [order[L], order[2]] = [order[2], order[L]];
         for (const sn of places) {
-          best = Math.max(best, valueOf(order, sn, charts));
-          charts.forEach((c, i) => { bestByChart[i] = Math.max(bestByChart[i], valueOf(order, sn, [c])); });
+          best = Math.max(best, valueOf(order, sn));
         }
       }
       return;

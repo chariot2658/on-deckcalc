@@ -400,6 +400,18 @@ async function workerAutoSkip() {
   assert.strictEqual(result.skipRank, 5);
   assert.ok(result.medianSkip.points < result.unplayedSkip.points);
   assert.ok(result.unplayedSkip.points < result.results[0].points);
+  ctx.msg.input.boosts = 6;
+  await vm.runInContext("search(msg)", ctx);
+  assert.ok(result.stats.recordCached, "boost changes reuse the record search");
+  // Truncation happens once per live, after applying boosts.
+  const fresh = E.searchSkip({ ...ctx.msg.input, master: m, event: ev8, skipRank: 5 });
+  assert.equal(result.results[0].points, fresh.results[0].points);
+  ctx.msg.input.accuracy = { perfectRate: 0.95, breaks: 0 };
+  await vm.runInContext("search(msg)", ctx);
+  assert.equal(result.stats.recordCached, false, "accuracy changes require a new record search");
+  vm.runInContext("self.onmessage({ data: init })", ctx);
+  await vm.runInContext("search(msg)", ctx);
+  assert.equal(result.stats.recordCached, false, "reloading data clears the record search");
   console.log("worker checks all songs and keeps a rare record separate from median rewards: ok");
 }
 

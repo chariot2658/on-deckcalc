@@ -1,6 +1,4 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
 const Engine = require("../engine.js");
 
@@ -38,12 +36,13 @@ const Data = {
   safeSet: (key, value) => storage.set(key, value),
   safeRemove: (key) => storage.delete(key),
 };
-const source = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
+const source = require("./scripts.js").appSource();
 const startup = /loadAll\(false\);\s*\}\)\(\);\s*$/;
 assert.match(source, startup);
 vm.runInNewContext(source.replace(startup, `
   state.master = master;
   renderAll = renderSettings;
+  Object.assign(document, { confirmAction });
   loadRoster();
   renderSettings();
 })();
@@ -86,7 +85,23 @@ const saved = () => JSON.parse(storage.get(rosterKey));
   assert.equal(vip.value, 4);
   assert.equal(character.value, 25);
   assert.equal(bandItem.value, 8);
-  console.log("roster import and settings rendering: ok");
+  let finishRead;
+  const reading = elements.get("#importFile").onchange({
+    target: { files: [{ text: () => new Promise((resolve) => { finishRead = resolve; }) }] },
+  });
+  await loadFile({ members: [{ id: 2, level: 50 }] });
+  finishRead(JSON.stringify({ members: [{ id: 3, level: 60 }] }));
+  await reading;
+  assert.equal(saved().members[2].level, 50, "late reads cannot replace a changed roster");
+  assert.equal(document.confirmAction("preset"), false);
+  assert.equal(document.confirmAction("clear"), false);
+  assert.equal(document.confirmAction("delete"), false);
+  assert.equal(document.confirmAction("delete"), true, "only a second identical action confirms");
+  assert.equal(document.confirmAction("preset"), false);
+  await loadFile({ members: [{ id: 2, level: 51 }] });
+  assert.equal(document.confirmAction("preset"), false, "a roster change invalidates the confirmation");
+  assert.equal(document.confirmAction("preset"), true);
+  console.log("roster import, late reads, independent confirmations and settings rendering: ok");
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

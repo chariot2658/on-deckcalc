@@ -24,6 +24,13 @@
     return out;
   }
   const ORDERS = permutations(5);
+  // Five rotations balance each position. With a single seed, repeat the block on a
+  // different ordering instead of replaying the same five outcomes. The 24 orders
+  // starting with 0 represent disjoint blocks. A stride coprime to 24 spreads out
+  // partial samples while preserving the first five orders and all LUCK sequences.
+  const BALANCED_ORDERS = ORDERS.map((_, t) =>
+    ORDERS[(Math.floor(t / 5) * 7) % 24].map((slot) => (slot + t) % 5));
+  const sampleOrder = (seeds, t) => BALANCED_ORDERS[t % (seeds.length === 1 ? 120 : 5)];
 
   /**
    * Replay performers of a deck: members [{id, skillLevel, gekisouSkillLevel}], snaps [{id, rank} | null], slot by
@@ -223,14 +230,14 @@
 
   /**
    * The mean score of a deck over the performance orders (and the seeds of a chart with a LUCK range) from `runs` whole
-   * runs of a chartRunner: run t plays the cyclic order shifted by t on seeds[t]. Five consecutive runs put every member
+   * runs of a chartRunner: run t plays a balanced order on seeds[t]. Each block of five runs puts every member
    * at every position once, which gives the mean over the 120 orders exactly when the members' gains add up (as
    * orderScores checks); a LUCK chart takes `runs` seeds (a multiple of 5), the same for every deck compared. `from`
    * skips the first runs (the mean of runs from..runs-1), to add runs to an earlier mean.
    */
   function meanScore(run, power, perf, seeds, runs, from = 0) {
     let sum = 0;
-    for (let t = from; t < runs; t++) sum += run(power, perf, [0, 1, 2, 3, 4].map((i) => (i + t) % 5), seeds[t % seeds.length]);
+    for (let t = from; t < runs; t++) sum += run(power, perf, sampleOrder(seeds, t), seeds[t % seeds.length]);
     return sum / (runs - from);
   }
 
@@ -239,7 +246,7 @@
   // rounding of meanScore, including when a previous mean is extended.
   function sampleScores(run, power, perf, seeds, runs, from = 0) {
     const out = [];
-    for (let t = from; t < runs; t++) out.push(run(power, perf, [0, 1, 2, 3, 4].map((i) => (i + t) % 5), seeds[t % seeds.length]));
+    for (let t = from; t < runs; t++) out.push(run(power, perf, sampleOrder(seeds, t), seeds[t % seeds.length]));
     return out;
   }
 
@@ -270,7 +277,7 @@
   function snapSkillJobs(m, pairs) {
     return pairs.map((pr) => {
       const p = { ...performers(m, [pr.member], [pr.snap])[0], gekisouSkill: null, gekisouSupportSkills: [] };
-      // Members of one live skill score alike without snaps (the key's member part, Engine.snapSkillKey).
+      // scoreScope shares the bare replay across equivalent live effects, including different levels.
       const bare = { ...p, supportSkills: [] };
       return { keys: pr.keys || [pr.key], without: pr.memberKey || JSON.stringify(bare), p, bare };
     });
@@ -861,6 +868,7 @@
       for (const [key, a] of src) out.set(key, { tail: a.tail / n, tailPerfect: a.tailPerfect / n, ranges: a.ranges.map(([x, y]) => [x / n, y / n]) });
       return out;
     };
+    const chart = JSON.parse(session.describeChart(scoreId));
     return {
       seeds,
       replaySeeds: spec.seeds.slice(),
@@ -871,7 +879,8 @@
       aptSupport: mean(aptSupport),
       justRanges,
       // The ranges' times, which Engine.battleRates needs to play a deck's Just windows (music-data's startMs/endMs).
-      spans: JSON.parse(session.describeChart(scoreId)).fevers.map(([s, e]) => [s, e]),
+      spans: chart.fevers.map(([s, e]) => [s, e]),
+      events: chart.skillEvents,
     };
   }
 
