@@ -7,12 +7,16 @@ function createWorkerClient(state, Engine) {
   const pending = new Map();
   let workerSeq = 0;
   let rejectReady = null;
-  function workerCall(msg, onProgress) {
+  async function workerCall(msg, onProgress) {
+    const worker = state.worker;
+    if (!worker) throw new Error("背景計算無法使用，請重新整理頁面再試。");
+    if (rejectReady) await state.workerReady;
+    if (worker !== state.worker) throw workerRestarted;
     return new Promise((resolve, reject) => {
       const id = ++workerSeq;
       pending.set(id, { resolve, reject, onProgress });
       try {
-        state.worker.postMessage({ ...msg, id });
+        worker.postMessage({ ...msg, id });
       } catch (err) {
         pending.delete(id);
         reject(err);
@@ -20,7 +24,7 @@ function createWorkerClient(state, Engine) {
     });
   }
 
-  const workerRestarted = new Error("worker restarted");
+  const workerRestarted = new Error("背景計算已重新啟動，請重新計算。");
   function stopWorker(error = workerRestarted) {
     const worker = state.worker;
     state.worker = null;
@@ -102,21 +106,19 @@ function createWorkerClient(state, Engine) {
         return {
           error: out.error, stats: out.stats, rate: out.rate, gekisou: null, random: false,
           skip: true, skipRank: out.skipRank, skipAuto: true, recordSongCount: out.recordSongCount,
-          recordDeck: Engine.plainDeck(out.recordDeck), medianSkip: out.medianSkip, unplayedSkip: out.unplayedSkip,
+          recordDeck: out.recordDeck ? Engine.plainDeck(out.recordDeck) : null, medianSkip: out.medianSkip, unplayedSkip: out.unplayedSkip,
           results: out.results.map(Engine.plainDeck), songs: [],
         };
       }
       const out = Engine.search({ ...input, master: state.master, event, perPowerByScore: state.perPower, skillWeights: state.skillWeights, battle: state.battle, lengthByScore: state.lengths, now: new Date(now) });
       return { error: out.error, stats: out.stats, rate: out.rate, gekisou: out.gekisou, random: !!out.random, results: out.results.map(Engine.plainDeck), songs: (out.songs || []).map(Engine.plainDeck) };
     }
-    await state.workerReady;
     return workerCall({ type: "search", eventId, input, now }, onProgress);
   }
 
   // Saved decks for a public room (worker only: they are ranked by the simulation).
   async function runSaved(input, eventId, onProgress) {
     if (!state.worker) throw new Error("預存隊伍要在背景執行緒（Web Worker）計算，這個瀏覽器無法使用");
-    await state.workerReady;
     return workerCall({ type: "saved", eventId, input, now: Date.now() }, onProgress);
   }
 

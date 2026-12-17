@@ -1450,12 +1450,20 @@
     const build = (ranges) => {
       soloOn(ranges);
       const pool = [];
-      for (const g of goals) pool.push(...firstOfEach(allMembers.filter((c) => c.gainGoal === g && c.gain > 0).sort((a, b) => b.gain - a.gain), 3));
+      // At 0% JUST a member can gain nothing alone yet benefit from
+      // PERFECT → JUST snaps. A single-goal roster still needs five slots.
+      for (const g of goals) pool.push(...firstOfEach(allMembers.filter((c) => c.gainGoal === g).sort((a, b) => b.gain - a.gain), 3));
+      const chars = new Set(pool.map((x) => x.characterId));
+      for (const c of allMembers) {
+        if (chars.size >= 5) break;
+        if (chars.has(c.characterId)) continue;
+        pool.push(c);
+        chars.add(c.characterId);
+      }
       snapGains(ranges, firstOfEach(allMembers.filter((c) => pool.includes(c)), 5));
       const snapPool = allSnaps.slice(0, 6);
       // Members that only let a snap match its band (the best of each band the leading snaps match), then any to make 5.
       if (!fillers) fillers = trialFillers(m, ownedM, ownedOnly, new Set(allMembers.map((x) => x.id)), true);
-      const chars = new Set(pool.map((x) => x.characterId));
       const fill = fillers.filter((x) => !chars.has(x.characterId));
       const want = new Set();
       for (const s of snapPool) for (const bid of s.matchBandIds || []) want.add(bid);
@@ -1518,7 +1526,7 @@
     // Free snap slots: snaps that still help beside the deck, then the ones keeping the Gekisou COMBO (each on a member
     // of its band where one is free), then LIFE ones when a member's skill wants LIFE (2001).
     const used = new Set(slots.map((sl) => sl.snap && sl.snap.id).filter(Boolean));
-    const rest = allSnaps.filter((s) => !used.has(s.id) && s.gain > 0);
+    const rest = allSnaps.filter((s) => !used.has(s.id) && (!deckChart || s.gain > 0));
     const skip = new Set([...used, ...rest.map((s) => s.id)]);
     const keepCombo = collectMatchingSnaps(m, ownedS, ownedOnly, TRIAL_SKILL_TYPES.combo.snaps, skip).map((s) => ({ ...s, filler: true, fillerLabel: "保住激奏 COMBO" }));
     for (const s of keepCombo) skip.add(s.id);
@@ -1547,8 +1555,10 @@
     const inDeck = slots.map((sl) => sl.snap).filter(Boolean);
     const rankedSnaps = [...inDeck.filter((x) => !x.filler).sort((a, b) => (b.gain || 0) - (a.gain || 0)), ...inDeck.filter((x) => x.filler)];
     // As listed: each member's and snap's gain in its own goal's count on the deck's chart.
-    for (const c of allMembers) c.score = c.gain || 0;
-    for (const s of allSnaps) s.score = s.countGain || 0;
+    if (deckChart) {
+      for (const c of allMembers) c.score = c.gain;
+      for (const s of allSnaps) s.score = s.countGain;
+    }
 
     for (const c of chartsOut) if (c.estimate) c.primary = c.estimate.value;
     chartsOut.sort((a, b) => {

@@ -72,7 +72,7 @@ async function testReview() {
   const state = {
     master: {
       t: { MasterMemberCard: [member], MasterSupportCard: [snap] },
-      memberCards: new Map([1, 2, 3].map(id => [id, member])), snaps: new Map([[4, snap]]),
+      memberCards: new Map([1, 2, 3].map(id => [id, { ...member, _id: id }])), snaps: new Map([[4, snap]]),
     },
     version: { version: 1 }, settings: { region: "hk-tw-mo" },
     roster: {
@@ -94,7 +94,7 @@ async function testReview() {
   Object.assign(context, {
     createImageBitmap: async () => ({ width: 8, height: 8 }),
     document: { createElement: () => ({ getContext: () => ({ drawImage: noop, getImageData: noop }), toDataURL: String }) },
-    Engine: { memberLimits: () => ({ maxAwake: 1, limit: () => 30 }), snapLimit: () => 50 },
+    Engine: { memberLimits: (_m, card) => ({ maxAwake: 1, limit: () => card._id === 2 ? 60 : 30 }), snapLimit: () => 50 },
     Data: { memberThumb: String, snapThumb: String },
     Recognize: {
       detectGrid: () => images.shift(), thumbFeature: noop,
@@ -134,6 +134,18 @@ async function testReview() {
   apply();
   assert.equal(state.roster.members[1].level, 25, "an impossible reading does not overwrite a known level");
   assert.equal(state.roster.members[2].level, 20, "a failed shot blocks deletion even if the checkbox is forced on");
+
+  await readShots({ kind: "member", cards: [card(1, 45, false)] });
+  assert.match(html(), /class="i-level" [^>]+value=""/);
+  change("member:1", ".i-id", { value: "2" });
+  assert.match(html(), /class="i-level" [^>]+value="45"/, "choosing the correct rarity restores a valid OCR level");
+  $("#imp-apply").onclick();
+  assert.equal(state.roster.members[2].level, 45);
+  await readShots({ kind: "member", cards: [card(1, 45, false)] });
+  change("member:1", ".i-level", { value: "28" });
+  change("member:1", ".i-id", { value: "2" });
+  assert.match(html(), /class="i-level" [^>]+value="28"/, "manual correction overrides OCR");
+  $("#imp-clear").onclick();
 
   await readShots({ kind: "member", cards: [card(1, 15, false), card(2, 18)] });
   change("member:1", ".i-id", { value: "2" });

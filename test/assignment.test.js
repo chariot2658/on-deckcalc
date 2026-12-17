@@ -147,6 +147,25 @@ for (let t = 0; t < 40; t++) {
   assert.equal(bestAssignmentK(weights, 8, mk, 1, fixed), 20);
   assert.ok(assignmentBoundK(weights, 8, mk, 1, fixed) >= 20);
 }
+// A required conversion snap may also be a JUST window. The fast two-phase
+// path must not keep the higher-power state that skipped it.
+{
+  const G = matrix(6, (_, j) => j ? 10 : 1), X = matrix(6, () => 0);
+  const zero = Array(6).fill(0), required = [256, 0, 0, 0, 0, 0];
+  const fixed = { special: required, required, allowed: matrix(6, () => true) };
+  const jd = {
+    anyWin: [true], wins: (_, j) => !j, add: () => 1, Xof: () => X, hiOf: () => X,
+    lin: () => ({ a: 1, b: 1, c: 1 }), value: (s) => 1 + s.power, floor: -Infinity,
+  };
+  const result = snapStates(G, zero, zero, 6, X, null, jd, fixed);
+  assert.ok(result.length && result.every((s) => s.prof === 1));
+  assert.equal(Math.max(...result.map(s => s.power)), 41);
+  assert.equal(bestAssignment(G, 6, fixed), 41);
+  const marks = matrix(6, () => 0);
+  assert.equal(assignmentBoundK(G, 6, marks, 0, fixed), 41);
+  assert.deepEqual(snapStates(G, zero, zero, 6, X, null, { ...jd, floor: 43 }, fixed), []);
+}
+
 const none = matrix(1, () => 0);
 assert.deepEqual(snapStates(none, [0], [0], 1, null, null, null,
   { special: [true], required: [true], allowed: none }), [], "an unusable required snap makes a branch infeasible");

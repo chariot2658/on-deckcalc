@@ -188,6 +188,8 @@
       }
     }
 
+    // Equivalent score formulas can round in opposite directions at a tie.
+    const padded = (x) => Number.isFinite(x) ? x + Math.abs(x) * 1e-9 : x;
     function start(s) {
       const { vs, basePower, maxPower, boost, win, fixed } = prepare(s);
       const low = rates(boost);
@@ -201,7 +203,7 @@
         let bound = Infinity;
         if (windows) {
           fillWeights(vs, low, profile ? rates(boost, profile) : low, rate, maxPower);
-          bound = share * (basePower * rate + assignmentBoundK(weights, snapCount, win, count, fixed));
+          bound = padded(share * (basePower * rate + assignmentBoundK(weights, snapCount, win, count, fixed)));
           if (bound === -Infinity) continue;
         }
         candidates.push({ count, rate, profile, bound });
@@ -219,7 +221,7 @@
       const assign = () => windows ? bestAssignmentK(weights, snapCount, win, count, fixed)
         : bestAssignment(weights, snapCount, fixed);
       fillWeights(vs, low, high, rate, maxPower);
-      const linear = basePower * rate + assign();
+      const linear = padded(basePower * rate + assign());
       if (linear === -Infinity || share * linear < floor) return;
 
       // For any k > 0, 4k(F+P)(c+X) <= (k(F+P)+c+X)^2. Choose k near
@@ -244,8 +246,7 @@
       }
       const z = base + assign();
       const product = z * z / (4 * k);
-      // Leave room for different floating-point summation orders at a tie.
-      state.out = Math.max(state.out, share * Math.min(linear, product + Math.abs(product) * 1e-9));
+      state.out = Math.max(state.out, share * Math.min(linear, padded(product)));
     }
 
     const done = (r) => r.i >= r.candidates.length;

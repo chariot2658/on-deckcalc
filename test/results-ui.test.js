@@ -114,6 +114,16 @@ const settingsKey = "deckcalc:p:hk-tw-mo:settings";
   page.renderResults(sample);
   assert.match(detail(), /成員、隊長、快照與難度都相同/);
   assert.equal((detail().match(/class="result"/g) || []).length, 1);
+  const onlyEstimate = (d, n) => ({ ...d, estScore: n, score: n + 0.9, simPay: { value: n + 0.9, score: n } });
+  const estimates = { ...song, saved: onlyEstimate(first, 900000), best: onlyEstimate(second, 900010) };
+  page.renderResults({
+    ...sample, simulated: false, input: { ...sample.input, objective: "score" },
+    songs: [estimates], groups: [{ ...sample.groups[0], deck: estimates.saved }],
+  });
+  assert.match(detail(), /class="points">900,000</);
+  assert.match(detail(), /class="points">900,010</);
+  assert.match(select("#saved-rows").innerHTML, /900,000.*900,010/s);
+  assert.doesNotMatch(detail(), /回放與估分差|回放後|900,001|900,011|NaN|undefined/);
   page.renderResults(out);
   modes[0].onchange();
   assert.equal(select("#result-status").hidden, false);

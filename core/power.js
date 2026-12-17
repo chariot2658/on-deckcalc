@@ -522,7 +522,8 @@
   /** Player-level context shared by every deck. */
   function makeContext(m, player, eventId, memberViews, snapViews, mode) {
     const effects = eventId ? eventEffects(m, eventId) : [];
-    const ranks = (player && player.characterRanks) || {};
+    player = player || {};
+    const ranks = player.characterRanks || {};
     let totalRank = 0;
     for (const c of m.characters.values()) {
       if (!c._isNonPlayable) totalRank += Number(ranks[c._id]) || 1;

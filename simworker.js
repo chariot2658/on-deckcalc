@@ -46,9 +46,19 @@ self.onmessage = async (e) => {
       const g = msg.gekisou;
       const key = sk + "|" + msg.scoreId + "|" + (g ? g.ranks.join(",") + ":" + g.justRate + (g.mean ? ":" + JSON.stringify(g.mean) : "") + (g.justBoost ? ":" + JSON.stringify(g.justBoost) : "") +
         (g.rankModel ? ":" + JSON.stringify([g.rankModel.players, g.rankModel.ranges]) : "") : "");
-      const cachedRun = runners.get(key);
-      const run = typeof cachedRun === "function" ? cachedRun : Simulate.chartRunner(s, msg.scoreId, g);
-      if (run !== cachedRun) runners.set(key, run);
+      let run = runners.get(key);
+      if (!run) {
+        try {
+          run = Simulate.chartRunner(s, msg.scoreId, g);
+        } catch (err) {
+          // Match orderScores on the main worker. A missing chart should
+          // leave the helper available for other songs in this batch.
+          if (msg.type !== "orderScores") throw err;
+          self.postMessage({ type: "done", out: null });
+          return;
+        }
+        runners.set(key, run);
+      }
       if (msg.type === "rewardScores" || msg.type === "orderScores") {
         const out = msg.type === "orderScores"
           ? Simulate.orderScores(s, msg.scoreId, msg.power, msg.perf, g, run)
@@ -69,6 +79,8 @@ self.onmessage = async (e) => {
       self.postMessage({ type: "done", out: Simulate.comboRankChart(s, msg.ctx, msg.scoreId, msg.pool) });
     } else if (msg.type === "arena") {
       self.postMessage({ type: "done", out: Simulate.measureBattleChart(s, msg.scoreId, msg.spec, progress) });
+    } else {
+      throw new Error("未知的回放工作類型：" + msg.type);
     }
   } catch (err) {
     sessions.clear();

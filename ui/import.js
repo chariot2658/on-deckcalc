@@ -125,7 +125,14 @@ function createImportTab(deps) {
   // Manual corrections and repeated screenshots must use the same card key.
   function mergeEntry(entry) {
     const key = entry.kind + ":" + entry.id;
+    // An uncertain thumbnail can have a lower cap than the real card.
+    // Keep the reading out of the applied value until a new ID validates it.
+    if (entry.pendingLevel) {
+      Object.assign(entry, entry.pendingLevel);
+      delete entry.pendingLevel;
+    }
     if (!(entry.level >= 1 && entry.level <= levelRange(entry.kind, entry.id))) {
+      if (entry.level) entry.pendingLevel = { level: entry.level, levelSure: entry.levelSure };
       entry.level = null;
       entry.levelSure = entry.levelConflict = false;
     }
@@ -358,6 +365,7 @@ function createImportTab(deps) {
       $(".i-inc", row).onchange = (ev) => ((e.include = ev.target.checked), renderImport());
       $(".i-level", row).onchange = (ev) => {
         const v = Math.round(Number(ev.target.value));
+        delete e.pendingLevel;
         e.level = v >= 1 ? Math.min(v, levelRange(e.kind, e.id)) : null;
         e.levelSure = !!e.level;
         e.levelConflict = false;

@@ -177,6 +177,8 @@ async tab => {
     await $("#savedQ").fill("");
     check(await selection.count() === teams && await query.evaluate(e => e.isConnected), "清除搜尋字後未還原選擇或輸入框被替換");
 
+    await $("#savedQ").fill("old profile");
+
     // A mixed trial is one simultaneous result per chart. Changing the chart
     // must keep the explicit choice and clear the previous replay.
     await resize(320);
@@ -211,7 +213,12 @@ async tab => {
     await resize(320);
     const copy = await $("#profile").inputValue();
     check(copy !== "hk-tw-mo" && !(await $("#results .result").count()), "複製設定檔帶入舊結果");
+    await open("trial");
+    check(await $('input[name="trialGoal"]:checked').inputValue() === "just", "副本沿用了舊試煉條件");
     await open("calc");
+    await run("快速");
+    check(await $("#savedQ").inputValue() === "" && await $('input[name="savedSort"]:checked').inputValue() === "type" &&
+      await savedRows.count() > 0 && !(await selection.count()), "副本沿用了原設定檔的逐曲篩選或選取");
     await choose("searchMode", "standard");
     await $("#profile").selectOption("hk-tw-mo");
     await loaded();

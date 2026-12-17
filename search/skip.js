@@ -5,8 +5,8 @@
 })(typeof self !== "undefined" ? self : this, function (deps) {
   "use strict";
   const {
-    LEADER_SLOT, RANK_NAMES, memberView, snapView, eventHasChallenge, accumulate, leaderBonuses, pctOf,
-    memberBase, slotF, slotG, makeContext, scoreRankOf, rankProgress, payoff, boostRate, eventPoints,
+    LEADER_SLOT, RANK_NAMES, rosterViews, eventHasChallenge, accumulate, leaderBonuses, pctOf,
+    memberBase, slotF, slotG, scoreRankOf, rankProgress, payoff, boostRate, eventPoints,
     eventItems, snapStates, pickToSnaps, rewardModel,
   } = deps;
 
@@ -23,12 +23,8 @@
     if (!event) return { error: "no-event", results: [] };
     const mode = input.mode === "challenge" || input.mode === "try" ? input.mode : "normal";
     const skipRank = Math.min(7, Math.max(2, Math.round(Number(input.skipRank) || 7)));
-    const player = input.player || {};
     const topK = Math.max(1, input.topK || 5);
-    const exclude = new Set((input.excludeMemberIds || []).map(Number));
-    const members = input.members.filter((o) => !exclude.has(Number(o.id))).map((o) => memberView(m, o, player)).filter(Boolean);
-    const snapsAll = input.snaps.map((o) => snapView(m, o)).filter(Boolean);
-    const ctx = makeContext(m, player, event._id, members, snapsAll, mode);
+    const { members, snaps: snapsAll, ctx } = rosterViews(input, mode);
 
     const pay = payoff(m, event, mode);
     const rate = boostRate(m, mode, input.boosts || 0);
@@ -112,6 +108,9 @@
       const ma = memMeta.get(a);
       const mb = memMeta.get(b);
       if (mb.pt < ma.pt || mb.it < ma.it || b.cardType !== a.cardType || !sameList(b.tags, a.tags) || !leaderAsGood(b, a)) return false;
+      // These categories can change which members receive a leader bonus.
+      if (!sameList(b.liveSkillCategories, a.liveSkillCategories) || !sameList(b.gekisouSkillCategories, a.gekisouSkillCategories) ||
+          b.gekisouMissionType !== a.gekisouMissionType) return false;
       if (mb.b.some((x, i) => x < ma.b[i]) || b.bandItemPct.some((x, i) => x < a.bandItemPct[i])) return false;
       const gt = mb.pt > ma.pt || mb.it > ma.it || mb.b.some((x, i) => x > ma.b[i]) ||
         b.bandItemPct.some((x, i) => x > a.bandItemPct[i]) || b.leaderSkillLevel > a.leaderSkillLevel;
@@ -262,6 +261,9 @@
    * Keep the median as a separate payoff, and show the unplayed C reward only as a conditional result.
    */
   function searchAutoSkip(input, candidates, simulations = []) {
+    // A skip record uses the solo thresholds, even if the caller was
+    // previously comparing multiplayer rooms.
+    const solo = { ...input, multi: null };
     let recordDeck = null;
     let bestProgress = -Infinity;
     for (const [i, candidate] of candidates.entries()) {
@@ -269,7 +271,7 @@
       const replay = simulations[i];
       const sim = replay?.scores?.length && Number.isFinite(replay.mean) && replay.scores.every(Number.isFinite) ? replay : null;
       const estimated = candidate.estScore / (accuracy || 1);
-      const { rankDist } = rewardModel(input, chart, candidate.breakLimit)(sim ? sim.scores : [estimated], 0, 0, candidate.greatScale);
+      const { rankDist } = rewardModel(solo, chart, candidate.breakLimit)(sim ? sim.scores : [estimated], 0, 0, candidate.greatScale);
       const [rank, rankChance] = rankDist.find(([, p]) => p > 1e-9) || rankDist[0];
       const meanScore = sim ? sim.mean * accuracy : candidate.estScore;
       const progress = rankProgress(chart.thresholds, meanScore);

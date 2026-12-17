@@ -61,6 +61,10 @@
   const saveProfiles = () => Data.safeSet("deckcalc:profiles", JSON.stringify(profiles));
   const loadSettings = () => {
     const s = { ...DEFAULT_SETTINGS, ...loadJson(pkey(profiles.active, "settings"), {}) };
+    if (!Object.hasOwn(Data.REGIONS, s.region)) s.region = DEFAULT_SETTINGS.region;
+    if (!Array.isArray(s.difficulties) || s.difficulties.some((d) => !Object.hasOwn(DIFF_NAMES, d))) {
+      s.difficulties = [...DEFAULT_SETTINGS.difficulties];
+    }
     s.searchMode = Engine.searchBudget(s.searchMode).id;
     // The score-mode branch had a third mode; it is now the score objective of a normal live.
     if (s.mode === "score") Object.assign(s, { mode: "normal", objective: "score" });
@@ -76,7 +80,7 @@
       return reg;
     }
     const old = loadJson("deckcalc:settings", {});
-    const current = Data.REGIONS[old.region] ? old.region : DEFAULT_SETTINGS.region;
+    const current = Object.hasOwn(Data.REGIONS, old.region) ? old.region : DEFAULT_SETTINGS.region;
     const list = [];
     for (const region of Object.keys(Data.REGIONS)) {
       const roster = Data.safeGet("deckcalc:roster:" + region);
@@ -91,6 +95,11 @@
     Data.safeSet("deckcalc:profiles", JSON.stringify(out));
     return out;
   }
+
+  const profileView = () => ({
+    filters: { m: { band: "", rarity: "", owned: false, bonus: false, q: "" }, s: { band: "", rarity: "", owned: false, bonus: false, q: "" } },
+    trial: { goal: "just", ownedOnly: null, minLevel: 1, maxLevel: null, difficulties: ["easy", "normal", "hard", "expert"], bandId: "", missionId: 0, tryOnly: false, minNotes: 0, showAllCharts: false, scoreId: 0, mixTargets: { just: 0, combo: 0, luck: 0 } },
+  });
 
   const state = {
     settings: loadSettings(),
@@ -107,14 +116,13 @@
     worker: null,
     workerReady: null,
     lastResults: null,
-    filters: { m: { band: "", rarity: "", owned: false, bonus: false, q: "" }, s: { band: "", rarity: "", owned: false, bonus: false, q: "" } },
-    trial: { goal: "just", ownedOnly: null, minLevel: 1, maxLevel: null, difficulties: ["easy", "normal", "hard", "expert"], bandId: "", missionId: 0, tryOnly: false, minNotes: 0, showAllCharts: false, scoreId: 0, mixTargets: { just: 0, combo: 0, luck: 0 } },
+    ...profileView(),
   };
 
   function loadJson(key, fallback) {
     try {
       const v = Data.safeGet(key);
-      return v ? JSON.parse(v) : fallback;
+      return v ? JSON.parse(v) ?? fallback : fallback;
     } catch (e) {
       return fallback;
     }
@@ -162,13 +170,14 @@
     return Number.isSafeInteger(level) && level > 0 ? level : fallback;
   }
 
-  function rosterLevelsById(levels) {
+  const characterRankLimit = () => state.master?.characterRankBonus?.at(-1)?.[0] || 50;
+  function rosterLevelsById(levels, limit = Infinity) {
     const result = {};
     if (!levels || typeof levels !== "object") return result;
     for (const [key, value] of Object.entries(levels)) {
       const id = rosterLevel(key, 0);
       const level = rosterLevel(value, 0);
-      if (id && level) result[id] = level;
+      if (id && level) result[id] = Math.min(limit, level);
     }
     return result;
   }
@@ -177,7 +186,7 @@
     return {
       ...player,
       vipRank: Math.min(30, rosterLevel(player?.vipRank)),
-      characterRanks: rosterLevelsById(player?.characterRanks),
+      characterRanks: rosterLevelsById(player?.characterRanks, characterRankLimit()),
       bandItems: rosterLevelsById(player?.bandItems),
       eventParameters: Boolean(player?.eventParameters),
     };
@@ -185,8 +194,10 @@
 
   function loadRoster() {
     const r = loadJson(rosterKey(), null);
-    state.roster = r && r.members ? r : { members: {}, snaps: {} };
-    state.roster.player = rosterPlayer(state.roster.player);
+    // Recover each collection independently if an older save is incomplete.
+    const record = (x) => x && typeof x === "object" && !Array.isArray(x);
+    const cards = (xs) => record(xs) ? Object.fromEntries(Object.entries(xs).filter(([id, o]) => rosterLevel(id, 0) && record(o))) : {};
+    state.roster = { members: cards(r?.members), snaps: cards(r?.snaps), player: rosterPlayer(r?.player) };
   }
   // The roster lives only in this browser, so changes not yet exported are tracked (ISO time of the first one, per
   // profile) to remind the user to back up.
@@ -239,7 +250,7 @@
     const g = state.master.gekisouSkills.get(c._gekisouSkillID);
     return g ? "激奏技能：" + T(g._nameTextID) : "";
   };
-  const typeDot = (t) => `<span class="type-dot t${t}" title="${esc(typeName(t))}"></span>`;
+  const typeDot = (t) => `<span class="type-dot t${esc(t)}" title="${esc(typeName(t))}"></span>`;
 
   function events() {
     return state.master.t.MasterEvent.slice().sort((a, b) => Engine.parseTime(b._startAt) - Engine.parseTime(a._startAt));
@@ -298,7 +309,9 @@
   // input or a failed download from saving profile A's roster under profile B.
   function clearLoadedProfile() {
     stopWorker();
+    resetResultView();
     Object.assign(state, {
+      ...profileView(),
       master: null, version: null, roster: null, perPower: null, lengths: null, chartNotes: null,
       skillWeights: null, battle: null, replay: null, lastResults: null,
     });
@@ -439,17 +452,17 @@
     const parts = [];
     if (e._memberCardId > 0) {
       const c = m.memberCards.get(e._memberCardId);
-      if (c) parts.push(`${rarityName(c._rarity)} ${cardName(c)}「${memberTitle(c)}」`);
+      if (c) parts.push(esc(`${rarityName(c._rarity)} ${cardName(c)}「${memberTitle(c)}」`));
     }
     if (e._supportCardId > 0) {
       const s = m.snaps.get(e._supportCardId);
-      if (s) parts.push(`${rarityName(s._rarity)} ${cardName(s)}「${snapTitle(s)}」`);
+      if (s) parts.push(esc(`${rarityName(s._rarity)} ${cardName(s)}「${snapTitle(s)}」`));
     }
-    if (e._characterId > 0) parts.push(charName(e._characterId));
-    if (e._bandId > 0) parts.push(bandName(e._bandId));
+    if (e._characterId > 0) parts.push(esc(charName(e._characterId)));
+    if (e._bandId > 0) parts.push(esc(bandName(e._bandId)));
     if (e._cardType > 0) parts.push(typeDot(e._cardType) + " " + esc(typeName(e._cardType)));
-    if (e._tagId > 0) parts.push("標籤 " + tagName(e._tagId));
-    return parts.length ? parts.map((p) => (p.startsWith("<") ? p : esc(p))).join("、") : "全部";
+    if (e._tagId > 0) parts.push("標籤 " + esc(tagName(e._tagId)));
+    return parts.length ? parts.join("、") : "全部";
   }
 
   function renderRules(ev) {
@@ -848,6 +861,7 @@
   }
 
   async function calculate() {
+    const id = ++calculationId;
     const s = structuredClone(state.settings);
     const ev = currentEvent();
     const btn = $("#run");
@@ -856,6 +870,9 @@
     const arena = s.mode === "arena";
     const rule = arena ? arenaRuleOf(s) : null;
     if (arena && !rule) {
+      activeCalculation = null;
+      state.lastResults = null;
+      refreshCalculationStatus();
       $("#results").innerHTML = `<div class="panel warn">這個聯賽現在不在賽季或規則開放時段。</div>`;
       btn.disabled = false;
       btn.textContent = runLabel(s);
@@ -863,7 +880,6 @@
     }
     const hasChallenge = Engine.eventHasChallenge(ev);
     const score = s.objective === "score" || arena;
-    const id = ++calculationId;
     const key = activeCalculation = calculationKey();
     const isSkip = !arena && isSkipOf(s);
     const saved = !isSkip && (savedOf(s) || arena);
@@ -903,7 +919,9 @@
     // objective, snap skills; saved decks then search and simulate.
     const STAGES = { arena: "量激奏舞台的譜面", combo: "量 COMBO 激奏數加成", rank: "量 COMBO 段的任務 pt 範圍", rates: "模擬快照技能", rewards: "模擬評級與活動收益", orders: "模擬 120 種出場順序", search: arena ? "搜尋隊伍" : "搜尋預存隊伍", simulate: arena ? "模擬隊伍" : "模擬預存隊伍" };
     const progress = (done, total, stage) => {
-      if (btn.isConnected) btn.textContent = `${STAGES[stage] || STAGES.rates}… ${Math.floor((done / Math.max(1, total)) * 100)}%`;
+      if (id !== calculationId || key !== calculationKey()) return;
+      const current = $("#run");
+      if (current) current.textContent = `${STAGES[stage] || STAGES.rates}… ${Math.floor((done / Math.max(1, total)) * 100)}%`;
     };
     try {
       // Normal lives also earn CP (by rank only). Value it at what the best challenge deck turns it into, so the
@@ -948,7 +966,7 @@
     return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
   };
 
-  const { renderResults, resetResultSelection } = createResultView({
+  const { renderResults, resetResultSelection, resetResultView } = createResultView({
     $, esc, fmt, pct, DIFF_NAMES, RANK_LABEL, state, saveSettings, cardName, memberTitle, snapTitle, bandName,
     musicTitle, typeDot, cardBonus, simulateDecks, wan, searchHint, arenaTypeText, arenaMissionText, arenaTierNames,
     clamp, mmss, GEKISOU_TYPES,
@@ -1220,7 +1238,7 @@
             const list = chars.filter((c) => c._bandID === b._id);
             if (!list.length) return "";
             return `<h3>${esc(T(b._nameTextID))}</h3><div class="char-ranks five">${list
-              .map((c) => `<label>${esc(T(c._nameTextID))}<input type="number" min="1" max="50" data-char="${c._id}" placeholder="1"></label>`)
+              .map((c) => `<label>${esc(T(c._nameTextID))}<input type="number" min="1" max="${characterRankLimit()}" data-char="${c._id}" placeholder="1"></label>`)
               .join("")}</div>`;
           })
           .join("")}
@@ -1287,7 +1305,7 @@
       const id = inp.dataset.char;
       inp.value = p.characterRanks[id] || "";
       inp.onchange = () => {
-        const v = rosterLevel(inp.value, 0);
+        const v = Math.min(characterRankLimit(), rosterLevel(inp.value, 0));
         if (v) p.characterRanks[id] = v;
         else delete p.characterRanks[id];
         inp.value = v || "";

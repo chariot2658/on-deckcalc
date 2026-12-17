@@ -309,6 +309,33 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
   assert.strictEqual(E.rankProgress(th, 7000000), 7 + 1 + 1);
 }
 
+// Two identical stat lines can differ in whether a leader targets them.
+// The higher-ID card is the sole match and must win the power tie-break.
+for (const [field, target, live, gekisou] of [
+  ["_liveSkillCategories", [999], { _skillCategories: [999] }, {}],
+  ["_gekisouSkillCategories", [999], {}, { _skillCategories: [999] }],
+  ["_gekisouMissionType", 999, {}, { _gekisouMissionType: 999 }],
+]) {
+  const card = m.memberCards.get(1);
+  const leader = E.memberView(m, { id: 2, level: 1 }, {});
+  const effect = { _skillConditionGroup: 0, _skillEffectType: 1000, _effectValue: 10000, _skillTargetIDs: [999] };
+  const master = {
+    ...m,
+    memberCards: new Map(m.memberCards).set(991, { ...card, _id: 991, _liveSkillID: 999, _gekisouSkillID: 999 }),
+    liveSkills: new Map(m.liveSkills).set(999, { ...m.liveSkills.get(card._liveSkillID), ...live }),
+    gekisouSkills: new Map(m.gekisouSkills).set(999, { ...m.gekisouSkills.get(card._gekisouSkillID), ...gekisou }),
+    skillTargets: new Map(m.skillTargets).set(999, { [field]: target }),
+    leaderEffects: new Map([[leader.leaderSkillId + ":" + leader.leaderSkillLevel, [effect]]]),
+  };
+  const run = (...ids) => E.searchSkip({
+    master, event: ev8, members: [...ids, 2, 3, 4, 5].map((id) => ({ id, level: 1 })), snaps: [], topK: 1, boosts: 3, skipRank: 4,
+  }).results[0];
+  const matched = run(991);
+  assert.equal(matched.score, run(1).score);
+  assert.ok(matched.power > run(1).power);
+  assert.equal(run(1, 991).power, matched.power, field);
+}
+
 // 10. Auto-skip pipeline on my-roster.json (Event 8 normal and try songs & Event 1 challenge)
 {
   const trySongs = new Set(E.eventSpecialSongs(m, ev8, "try").map((r) => r.musicId));
@@ -320,10 +347,17 @@ function bruteSkip({ event, mode, objective, boosts, skipRank, members, snaps, p
       difficulties: ["easy", "normal", "hard", "expert"], now: new Date("2026-12-09T15:00:00"),
       compareSongs: true, topK: 1,
     });
-    const skipOut = E.searchAutoSkip({
+    const skipInput = {
       master: m, event: ev, mode, objective: "points", boosts: mode === "challenge" ? 200 : 3,
       members: roster.members, snaps: roster.snaps, player: roster.player, topK: 5,
-    }, recOut.songs);
+    };
+    const skipOut = E.searchAutoSkip(skipInput, recOut.songs);
+    if (mode === "normal") {
+      const staleRoom = E.searchAutoSkip({ ...skipInput, multi: { players: 5 } }, recOut.songs);
+      assert.deepEqual(staleRoom.recordDeck, skipOut.recordDeck, "a solo skip record ignores previous room settings");
+      const duplicate = E.searchSkip({ ...skipInput, skipRank: expectedRank, snaps: [...roster.snaps, ...roster.snaps] });
+      assert.deepEqual(duplicate.results, skipOut.results, "skip bonuses cannot count a snap twice");
+    }
     assert.ok(skipOut.results.length > 0);
     assert.strictEqual(skipOut.recordDeck.rank, expectedRank, `${mode} auto recordDeck rank`);
     if (mode === "try") assert.ok(trySongs.has(skipOut.recordDeck.chart.musicId), "try: the record is set on a try song");

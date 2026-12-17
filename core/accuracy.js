@@ -120,6 +120,9 @@
   function comboRanges(battle, bt, sid, base) {
     const b = battle.byScore.get(sid);
     if (!b?.events || !b.spans) return [];
+    // Music data and describeChart list performance slots by index. Keep k
+    // for the weight lookup, but spend the shared COMBO budget in time order.
+    const events = [...b.events].sort((a, b) => a[1] - b[1] || a[0] - b[0]);
     const ranges = [];
     b.missions.forEach((mission, i) => {
       const n = b.justRanges?.[i]?.[1];
@@ -131,7 +134,7 @@
       const [start, end] = b.spans[i];
       let used = 0;
       const slots = [];
-      for (const [k, t] of b.events) {
+      for (const [k, t] of events) {
         if (t < start || t + 5000 > end) continue;
         const w = battle.kinds.map((_, q) => mult * b.seeds.reduce((s, x) =>
           s + (x.rangeWeights?.[q]?.[k]?.[i] || 0), 0) / b.seeds.length);
@@ -153,7 +156,7 @@
     const cache = new Map();
     const scale = 1 / (1 - 0.2 * p);
     return (h, l, regularShare = 0) => {
-      const key = h + ":" + l;
+      const key = h + ":" + l + (h ? "" : ":" + regularShare);
       if (cache.has(key)) return cache.get(key);
       let total = 0, notes = 0;
       const live = new Float64Array(kinds.length);
@@ -324,7 +327,7 @@
     const ramps = snaps.map((s) => s.supportSkills.flatMap(([id, lv]) => {
       const rows = m.supportSkillEffects.get(id + ":" + lv) || [];
       return rows.flatMap((e) => {
-        const ramp = e._skillEffectType === 2001 && e._activationTimeSecond === 5 && rampOf(m, e);
+        const ramp = e._skillEffectType === 2001 && e._activationTimeSecond === 5 && rampOf?.(m, e);
         if (!ramp) return [];
         const key = [ramp.n, ramp.max, e._effectValue, e._maxEffectValue].join(":");
         if (!slots) slots = charts.map((c, i) => rampWindows(battle, bt, c.scoreId, windows.get(c.scoreId) || [],

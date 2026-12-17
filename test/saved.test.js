@@ -124,7 +124,19 @@ async function pipeline(objective, withReplay = true, compareSnaps = false) {
   vm.runInContext(`master = {justTypes: []}; perPower = new Map(); battle = fakeBattle; replay = withReplay ? {} : null;
     engineInput = async () => prepared; scoreInput = async (input) => ({input});
     msg = {id: 1, input: prepared, eventId: 1, now: "2026-10-18T00:00:00Z"};`, context);
-  await vm.runInContext("savedDecks(msg)", context);
+  if (withReplay && objective === "score") {
+    let downloads = 0;
+    context.Simulate.loadReplay = async () => {
+      if (!downloads++) throw new Error("temporary download error");
+      return {};
+    };
+    await assert.rejects(vm.runInContext("savedDecks(msg)", context), /temporary download error/);
+    // Repeating the request while it is running must reuse each seed once.
+    await vm.runInContext('Promise.all([1, 2].map(id => self.onmessage({ data: { ...msg, type: "saved", id } })))', context);
+    assert.equal(downloads, 2);
+    assert.equal(result.id, 2);
+    assert.ok(result.stats.cached);
+  } else await vm.runInContext("savedDecks(msg)", context);
   assert.strictEqual(result.simulated, withReplay);
   for (const row of result.songs) {
     assert.ok(row.best.simPay.value >= row.saved.simPay.value);

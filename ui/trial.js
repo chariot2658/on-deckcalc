@@ -368,7 +368,6 @@ function createTrialTab(deps) {
       replayButton.disabled = true;
       try {
         status.textContent = "準備模擬…";
-        await state.workerReady;
         const input = {
           type: "trialReplay", justRate, targets: res.targets,
           members: res.slots.map(({ member }) => ({

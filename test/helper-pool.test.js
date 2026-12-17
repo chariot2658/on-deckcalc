@@ -36,7 +36,34 @@ function fixture(cores = 8) {
   return { workers, pool: ctx.helperPool(8), split: ctx.splitRateWork };
 }
 const noop = () => {};
+async function checkReplayHelper() {
+  const replies = [];
+  let loads = 0;
+  const helper = vm.createContext({
+    self: { postMessage: (msg) => replies.push(msg) }, importScripts() {},
+    Simulate: {
+      loadReplay: async () => { loads++; return {}; },
+      chartRunner: (_s, id) => {
+        if (!id) throw new Error("missing chart");
+        return () => 7;
+      },
+      orderScores: (_s, _id, _power, _perf, _g, run) => run(),
+    },
+  });
+  vm.runInContext(read("simworker.js"), helper);
+  const send = (type, scoreId) => helper.self.onmessage({ data: { type, scoreId, replay: {} } });
+  await send("orderScores", 0);
+  await send("orderScores", 1);
+  assert.deepEqual(replies.map((r) => [r.type, r.out]), [["done", null], ["done", 7]]);
+  assert.equal(loads, 1, "a missing chart must not discard the session");
+  await send("samples", 0);
+  assert.match(replies.at(-1).message, /missing chart/);
+  await send("unknown", 1);
+  assert.match(replies.at(-1).message, /unknown/);
+}
+
 async function check() {
+  await checkReplayHelper();
   assert.equal(fixture(2).pool, null);
   const { pool, workers, split } = fixture();
   assert.equal(workers.length, 6);

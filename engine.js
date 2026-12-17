@@ -619,7 +619,7 @@
     const n = cum && (cum._conditionValues || [])[0];
     const judgements = cum ? (cum._conditionTargetIDs || []).map((t) => (m.skillTargets.get(t) || {})._judgement) : [];
     if (!cum || cum._skillCumulativeConditionType !== 1000 || !(n > 0) || !judgements.includes(5) || !judgements.includes(6)) return null;
-    return { n, max: cum._maxCumulativeCount };
+    return { n, max: cum._maxCumulativeCount || Infinity };
   }
 
   /** Snap `s`'s score-up ramp rows (snapRampOf) whose member conditions member `v` meets. */
@@ -870,13 +870,24 @@
 
   // Bonus maps are keyed by card view identity. Results from searches with different
   // break limits must all be usable with the single context returned to the caller.
-  function searchRoster(input) {
+  function rosterViews(input, mode) {
     const m = input.master;
     const player = input.player || {};
     const exclude = new Set((input.excludeMemberIds || []).map(Number));
     const members = input.members.filter((o) => !exclude.has(Number(o.id))).map((o) => memberView(m, o, player)).filter(Boolean);
-    const snaps = input.snaps.map((o) => snapView(m, o)).filter(Boolean);
-    const ctx = makeContext(m, player, input.event?._id, members, snaps, input.mode || "normal");
+    // One copy per snap ID, including across break-protection branches.
+    const byId = new Map();
+    for (const o of input.snaps) {
+      const s = snapView(m, o);
+      if (s && !byId.has(s.id)) byId.set(s.id, s);
+    }
+    const snaps = [...byId.values()];
+    const ctx = makeContext(m, player, input.event?._id, members, snaps, mode);
+    return { members, snaps, ctx };
+  }
+
+  function searchRoster(input) {
+    const { members, snaps, ctx } = rosterViews(input, input.mode || "normal");
     // Keep the challenge parameter bonus but ignore reward bonuses in score mode.
     if (input.objective === "score") for (const b of [...ctx.memberBonus.values(), ...ctx.snapBonus.values()]) b.point = b.item = 0;
     return { members, snaps, ctx };
@@ -955,13 +966,15 @@
     if (chartList.length === 0) return { error: "no-charts", results: [] };
 
     const great = greatModel(m, accuracy, sw, input.skillWeights?.windows, chartList, scoreMode || roughSnaps ? snaps : [], {
-      termsOf: liveSkillTerms, holds: snapRowHolds, battle, bt, members, segmentMean, rampOf: snapRampOf,
+      termsOf: liveSkillTerms, holds: snapRowHolds, battle, bt, members, segmentMean,
+      // Charge lost ramp steps (and restore them on conversion) only when
+      // the corresponding all-Perfect snap skill is included in this search.
+      rampOf: snapSkill || roughSnaps ? snapRampOf : null,
       increment: (v, sid) => memberGekisouInc(m, battle, bt, v, sid, input.gekisouLevels),
     });
-    // Keep both sides of the adjustment together even in the preliminary
-    // score search, where the worker adds the rough AP ramp after ranking.
     const rampLoss = great?.rampLoss;
     const conversions = great?.combo;
+    const slack = (x) => x - Math.abs(x) * 1e-9;
     const fewerGreats = (order, pick, ci, prof) => {
       if (!great || !prof || !jw.isJust[ci]) return 0;
       const b = jw.btOf(prof);
@@ -1676,6 +1689,10 @@
     const leaderAsGood = (b, a) =>
       !isUsefulLeader(a) || (a.leaderSkillId === b.leaderSkillId && b.leaderSkillLevel >= a.leaderSkillLevel);
     const skillAsGood = (b, a) => {
+      // A COMBO snap's pairing ceiling is the same for every member, but
+      // the actual recovery depends on skill gains inside each COMBO span.
+      if (conversions && (a.liveSkillId !== b.liveSkillId || a.liveSkillLevel !== b.liveSkillLevel ||
+          a.gekisouSkillId !== b.gekisouSkillId || a.gekisouSkillLevel !== b.gekisouSkillLevel)) return false;
       if (topM && a.gekisouSkillId && !b.gekisouSkillId) return false;
       for (const of of [skillsOf, skillsOfTop]) {
         if (!of) continue;
@@ -2261,7 +2278,10 @@
       members.forEach((v, i) => {
         const j = snapObjs[i] ? snaps.indexOf(snapObjs[i]) : -1;
         const sup = j >= 0 ? of(v, j, g, prof) : null;
-        if (sup) x += sup[ci];
+        // Fixed formations on an alternate difficulty need the measured
+        // snap rate too. The assignment search adds this in snapRatesOf.
+        const measured = of === pairOf && snapSkill && j >= 0 ? snapXOf(v)[ci][j] : 0;
+        x += measured + (sup ? sup[ci] : 0);
         if (great && prof && (of === great.gain || of === pairOf)) x -= great.fewer(v, j, jw.btOf(prof))?.[ci] || 0;
       });
       if (conversions && (of === great.gain || of === pairOf)) {
@@ -3209,7 +3229,6 @@
       }
 
       const found = [];
-      const slack = (x) => x - Math.abs(x) * 1e-9;
       const threshold = () => (found.length >= topK ? slack(found[topK - 1].best.sum) : -Infinity);
       const coarse = firstBound || (sk.wk || gMax ? (s) => ubOf(s, true) : null);
       const refine = {
@@ -3403,7 +3422,6 @@
         }
       }
       // Sums over songs in a different order: a bound may fall a rounding error short of the exact payoff.
-      const slack = (x) => x - Math.abs(x) * 1e-9;
 
       // The others unknown (oppLevels): a song's payoff straight from its charts' thresholds per level, without tables
       // (build() makes the tables of the decks found). `x`: per chartList chart the rate added to perPower, or null;
@@ -3707,7 +3725,7 @@
       head = scoreBounds.powerHead(binPow, setPowerAt(best), maxSU + 5 * Math.max(...best));
     }
     function walkScore(T, bMax, powBound, ubOf, threshold, visit, refine = null, kc = 1, initial = null) {
-      scoreBounds.walk(Heap, bins, setEnum, T.rate.get(T.best) * kc, initial, (s) => ubOf(s, T), refine, threshold, visit);
+      scoreBounds.walk(Heap, bins, setEnum, T.rate.get(T.best) * kc, initial, (s) => ubOf(s, T), refine, () => slack(threshold()), visit);
     }
 
     const visitOrder = groupList.map((_, i) => i).sort((a, b) => firstOf.get(groupList[a].musicKey) - firstOf.get(groupList[b].musicKey) || a - b);
@@ -3901,7 +3919,7 @@
         const bf = bestF(s);
         const t = anySkill || stochastic ? tables(so.vs) : { bound: rt, mean: null };
         if (!scoreMode && groupFound.length >= searchK && !canEnter(so, bf, t.bound, gc, boundSkill(so.vs), groupFound[searchK - 1])) return;
-        const d = evaluate(so, bf, t.mean || t.bound, music, Xm, t.px, floorOf(s, groupFound.length >= searchK ? kth - Math.abs(kth) * 1e-9 : -Infinity));
+        const d = evaluate(so, bf, t.mean || t.bound, music, Xm, t.px, floorOf(s, groupFound.length >= searchK ? slack(kth) : -Infinity));
         if (!d) return;
         groupFound.push(d);
         groupFound.sort((a, b) => b.score - a.score || b.power - a.power);
@@ -3946,7 +3964,7 @@
               if (!canEnter(so, bf, ti.bound, list, sk && pick(sk), best[best.length - 1])) return;
             }
             const th = threshold();
-            const d = evaluate(so, bf, ti.mean || ti.bound, music, Xm, ti.px, floorOf(s, th - Math.abs(th) * 1e-9));
+            const d = evaluate(so, bf, ti.mean || ti.bound, music, Xm, ti.px, floorOf(s, slack(th)));
             if (!d) return;
             best.push(d);
             best.sort((a, b) => b.score - a.score || b.power - a.power);
@@ -4014,8 +4032,8 @@
 
   const createSkipSearch = typeof module !== "undefined" && module.exports ? require("./search/skip.js") : root.createSkipSearch;
   const { searchSkip, searchAutoSkip } = createSkipSearch({
-    LEADER_SLOT, RANK_NAMES, memberView, snapView, eventHasChallenge, accumulate, leaderBonuses, pctOf,
-    memberBase, slotF, slotG, makeContext, scoreRankOf, rankProgress, payoff, boostRate, eventPoints,
+    LEADER_SLOT, RANK_NAMES, rosterViews, eventHasChallenge, accumulate, leaderBonuses, pctOf,
+    memberBase, slotF, slotG, scoreRankOf, rankProgress, payoff, boostRate, eventPoints,
     eventItems, snapStates, pickToSnaps, rewardModel,
   });
 

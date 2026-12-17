@@ -7,6 +7,24 @@ function rand(n) {
   return Math.floor(seed / 4294967296 * n);
 }
 
+// (F + P) * rate can exceed F * rate + P * rate by one ULP. An
+// exactly tied deck still gets to compete on power and enumeration order.
+{
+  const vs = [0, 1, 2, 3, 4], power = new Map(vs.map((v) => [v, [1]]));
+  const low = new Map(vs.map((v) => [v, [0]])), win = vs.map(() => [0]);
+  for (const windows of [null, { K: 0, hostOf: () => false }]) for (let i = 1; i <= 200; i++) {
+    const F = 100000 + i, rate = 1 + i / 237;
+    const refine = chartRefinement({
+      snapCount: 1, share: 1, power, rates: () => low, windows, baseRate: () => rate,
+      prepare: () => ({ vs, basePower: F, maxPower: F + 1, win }),
+    });
+    const tie = (F + 1) * rate;
+    const state = refine.start(0);
+    while (!refine.done(state)) refine.step(0, state, tie);
+    assert.ok(refine.key(state) >= tie, "refinement must preserve a tie at " + i);
+  }
+}
+
 // Sorted addition order matters when several subsets have the same bound.
 {
   const inputs = [-Infinity, -1e50, -Number.MIN_VALUE, 0, 1 / 7, 1e-12, 1, 2 ** 53];

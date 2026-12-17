@@ -82,8 +82,7 @@ function createResultView(deps) {
     };
   }
 
-  function scoreParts(d, shown) {
-    const delta = compare.replayDelta(d, shown);
+  function scoreParts(d, delta) {
     return skillParts(d, true) + (delta
       ? `，回放與估分差 ${delta > 0 ? "+" : ""}${fmt(delta)}` : "");
   }
@@ -96,11 +95,11 @@ function createResultView(deps) {
     const slots = slotsHtml(d, scoreMode, out);
     const totals = compare.outcome(d, out);
     // Use the same sample set as the ranking, even if another preview has been requested.
-    const shown = scoreMode && (d.sim || d.simPay) ? Math.round(totals.score) : d.estScore;
+    const shown = totals.shown;
     const head = scoreMode
       ? `${multi ? "" : `<div class="rank-badge" title="${d.medianRank !== undefined ? "開紀錄的目標評級" : "這個分數在該曲的評級"}">${esc(d.rankName)}</div>`}
         <div><div class="big">預估${out.gekisou ? "激奏" : ""}分數 <span class="points">${fmt(shown)}</span></div>
-          <div class="small">${scoreParts(d, shown)}</div>
+          <div class="small">${scoreParts(d, totals.correction)}</div>
           ${justLine(d, out)}
           ${comboRankLine(d)}
           <div class="muted small">${esc(label)} · 依你的準度的期望值（出場順序隨機）${out.input.mode === "challenge" || out.input.mode === "try" ? " · 含活動數值加成" : ""}</div></div>`
@@ -115,7 +114,7 @@ function createResultView(deps) {
           ${justLine(d, out)}
           ${
             out.cpPlan && totals.cp
-              ? `<div class="small">CP 換算約 ${fmt(Math.round(d.cpPoints))} pt，合計約 <b class="points">${fmt(Math.round(totals.points + totals.cpPoints))} pt</b></div>`
+              ? `<div class="small">CP 換算約 ${fmt(Math.round(totals.cpPoints))} pt，合計約 <b class="points">${fmt(Math.round(totals.points + totals.cpPoints))} pt</b></div>`
               : ""
           }
           ${
@@ -146,9 +145,9 @@ function createResultView(deps) {
     const margin = d.needDisplayPower > 0 ? d.displayPower / d.needDisplayPower - 1 : null;
     const auto = multi && multi.auto;
     if (out.saved && d.simPay) {
-      const score = compare.outcome(d, out).score;
+      const { shown } = compare.outcome(d, out);
       return `<div><b>${esc(musicTitle(d.chart.musicId))}</b> ${DIFF_NAMES[d.chart.difficulty]} Lv${d.chart.level}</div>
-        <div class="small">綜合力 <b>${fmt(d.displayPower)}</b> · ${out.simulated ? "回放" : "預估"}平均 ${fmt(Math.round(score))} 分</div>
+        <div class="small">綜合力 <b>${fmt(d.displayPower)}</b> · ${out.simulated ? "回放" : "預估"}平均 ${fmt(shown)} 分</div>
         <div class="small muted">搜尋估分 ${fmt(d.estScore)}${skillParts(d)}</div>
         ${state.worker && state.replay ? `<div class="small sim" data-sim="${key}">模擬中…</div>` : ""}`;
     }
@@ -442,7 +441,7 @@ function createResultView(deps) {
     if (out.scoreError) parts.push(`<span class="warn">候選隊伍模擬不完整（${esc(out.scoreError)}），本次全部依搜尋估分排名。</span>`);
     if (multi) {
       parts.push(`多人（激奏）：用<b>開激奏</b>的分數（JUST 率 ${Math.round((out.gekisou ? out.gekisou.justRate : multi.justRate) * 100)}%、三段都${rankText(out.gekisou, multi)}），也就是房間合計用的分數。
-        成員的激奏技能會觸發搭配快照的激奏技能，而且各成員之間會互相影響、不能逐對相加，所以${out.random ? "公開房一隊打全部依各曲的平均估分排名。" : out.snapSkills && !out.scoreError ? `先選出最多 ${Math.max(out.input.topK || 5, Engine.searchBudget(out.input.searchMode).replayPool)} 支候選隊伍，再完整模擬並依分數排名。候選之外可能還有更好的隊伍。` : "本次依搜尋估分排名。"}
+        成員的激奏技能會觸發搭配快照的激奏技能，而且各成員之間會互相影響、不能逐對相加，所以${out.random ? "公開房一隊打全部依各曲的平均估分排名。" : out.snapSkills && !out.scoreError ? `先選出最多 ${Math.max(out.input.topK || 5, Engine.searchBudget(out.input.searchMode).replayPool)} 支總榜候選隊伍，連同入圍歌曲的估分第一名一起回放排名。候選之外可能還有更好的隊伍。` : "本次依搜尋估分排名。"}
         快照的「JUST 判定範圍 UP」讓 JUST 區間開始後幾秒（滿級是整段）的 JUST 判定範圍變寬：假設你按的時間誤差呈常態分佈，判定範圍合計 UP N% 時 JUST 率從 j 變成 erf((1+N%)·erfinv(j))（JUST 率低時約 1+N% 倍），搜尋和模擬都照這個 JUST 率算；這是對打法的假設，實際看你的時機分佈。
         結算畫面大字的 SCORE（存成最高分）不含激奏，和單人一樣，請用「單人」計算。`);
     }
@@ -550,8 +549,12 @@ function createResultView(deps) {
 
   // --- song comparison ---
 
-  const songView = { showAll: false, selected: null };
-  const savedView = { q: "", sort: "type", selected: null };
+  let songView, savedView;
+  function resetResultView() {
+    songView = { showAll: false, selected: null };
+    savedView = { q: "", sort: "type", selected: null };
+  }
+  resetResultView();
 
   // --- saved decks (public rooms) ---
 
@@ -743,6 +746,7 @@ function createResultView(deps) {
   function renderSavedRows(el, out) {
     const order = [1, 2, 3, 0];
     const q = savedView.q.trim().toLowerCase();
+    const shown = (deck, value) => out.input.objective === "score" ? compare.outcome(deck, out).shown : Math.round(value);
     const rows = (out.songs || [])
       .map((x) => {
         const sv = savedValue(x.saved.simPay, out);
@@ -763,8 +767,8 @@ function createResultView(deps) {
           <td><b>${esc(r.title)}</b> <span class="muted small">${DIFF_NAMES[d.chart.difficulty]} Lv${d.chart.level}</span></td>
           <td class="small">${esc(missionsOf(d, out))}</td>
           <td>${esc(t.name)}</td>
-          <td class="num"><b>${fmt(Math.round(r.sv))}</b>${rank ? `<br><span class="muted small">${esc(rank)}</span>` : ""}</td>
-          <td class="num">${fmt(Math.round(r.bv))}</td>
+          <td class="num"><b>${fmt(shown(d, r.sv))}</b>${rank ? `<br><span class="muted small">${esc(rank)}</span>` : ""}</td>
+          <td class="num">${fmt(shown(r.x.best || d, r.bv))}</td>
           <td class="num ${r.gap > 0.03 ? "warn" : r.gap <= 0.001 ? "muted" : ""}">${r.gap > 0.001 ? "+" + (r.gap * 100).toFixed(1) + "%" : r.bv > r.sv ? "略高" : "已是最佳"}</td>
         </tr>`;
       })
@@ -893,8 +897,8 @@ function createResultView(deps) {
     const multi = out.input.multi;
     const replayed = out.songs.some((d) => d.sim);
     const list = out.songs.map((d, k) => {
-      const score = compare.outcome(d, out).score;
-      return { d, k, score, shown: d.sim ? Math.round(score) : d.estScore };
+      const { score, shown, correction } = compare.outcome(d, out);
+      return { d, k, score, shown, correction };
     }).sort((a, b) => b.score - a.score);
     const shown = songView.showAll ? list : list.slice(0, SONG_LIMIT);
     if (songView.selected !== null && !shown.some((r) => r.k === songView.selected)) {
@@ -913,7 +917,7 @@ function createResultView(deps) {
           }</td>
           <td class="num"><b>${fmt(r.shown)}</b></td>
           ${multi ? "" : `<td>${esc(d.rankName)}</td>`}
-          <td class="score-parts small">${scoreParts(d, r.shown)}</td>
+          <td class="score-parts small">${scoreParts(d, r.correction)}</td>
           <td class="num">${fmt(d.displayPower)}</td>
         </tr>`;
       })
@@ -952,5 +956,5 @@ function createResultView(deps) {
     savedView.selected = null;
   }
 
-  return { renderResults, resetResultSelection };
+  return { renderResults, resetResultSelection, resetResultView };
 }

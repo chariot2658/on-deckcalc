@@ -169,13 +169,19 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
   };
   const checkSongWinners = () => {
     if (!pick || context.msg.input.objective !== "score" || args.includes("--baseline")) return;
-    const seen = new Set();
+    const score = (d) => d.sim.mean * d.accuracy;
+    const memberKey = (d) => d.members.map((v) => v.id).sort().join(",");
+    const overall = new Map(result.results.map((d) => [memberKey(d), d]));
+    assert.equal(overall.size, result.results.length, "one overall result per member set");
     for (const d of result.results) {
       const id = d.chart.musicId;
-      if (seen.has(id)) continue;
-      seen.add(id);
       const bySong = result.songs.find((row) => row.chart.musicId === id);
-      assert.ok(JSON.stringify(bySong) === JSON.stringify(d), "private room: winning replay must match the song row for " + id);
+      assert.ok(bySong?.sim && score(bySong) >= score(d), "the song winner must cover every replay on " + id);
+      // The song winner can be an even stronger overall result on another song.
+      if (score(bySong) > score(d)) {
+        const best = overall.get(memberKey(bySong));
+        assert.ok(best && score(best) >= score(bySong), "a stronger song winner must also rank overall");
+      }
     }
   };
   await recalc("first");

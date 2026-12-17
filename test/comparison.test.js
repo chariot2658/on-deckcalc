@@ -47,6 +47,16 @@ assert.match(c.explain({ ...first, estScore: second.estScore + 1 }, second, scor
 assert.match(c.table(paired, a, score, "甲", "乙"), /回放與估分差<\/th><td>\+550<\/td><td>—<\/td><td>—/);
 assert.doesNotMatch(c.table(first, second, out, "甲", "乙"), /回放與估分差/);
 assert.doesNotMatch(c.table(a, b, score, "甲", "乙"), /回放與估分差/);
+// Without a WASM replay, saved simPay is just a fractional estimate.
+const offline = { ...score, saved: true, simulated: false };
+const estA = { ...a, score: 120.9, estScore: 120, simPay: { value: 120.9 } };
+const estB = { ...b, score: 119.1, estScore: 119, simPay: { value: 119.1 } };
+assert.equal(c.outcome(estA, offline).shown, 120);
+assert.equal(c.outcome(estA, offline).correction, null);
+assert.match(c.table(estA, estB, offline, "甲", "乙"), /激奏分數<\/th><td>120<\/td><td>119<\/td><td>\+1/);
+assert.doesNotMatch(c.table(estA, estB, offline, "甲", "乙"), /回放與估分差/);
+assert.doesNotMatch(c.explain(estA, estB, offline, "甲", "乙"), /回放/);
+assert.equal(c.outcome(estA, { ...offline, simulated: true }).correction, 1);
 const pay = { ...a, simPay: { value: 1111111111, score: 400, cp: 4.1, items: 43, points: 123.5, rankDist: [[3, 0.2], [4, 0.8]] } };
 const v = c.outcome(pay, out);
 assert.equal(v.value, 131.7);

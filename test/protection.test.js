@@ -29,6 +29,16 @@ const cap = (vs, ss) => {
   return [0, 1, 2, 3, 4, 6][ss[i].rank] * (ch._bandID === 1 ? 2 : 1);
 };
 
+// Duplicates must not create extra copies of a conversion or a power bonus.
+assert.deepEqual(E.makeContext(m, null, 1, [], []), E.makeContext(m, {}, 1, [], []));
+for (const input of [base, { ...base, accuracy: acc(3) }]) {
+  const unique = [snaps.at(-1), snaps[0]];
+  const original = E.search({ ...input, snaps: unique });
+  const duplicate = E.search({ ...input, snaps: [...unique, ...unique.map((s) => ({ ...s }))] });
+  assert.equal(duplicate.ctx.snapBonus.size, 2);
+  assert.deepEqual(duplicate.results, original.results);
+}
+
 // One note and fractional counts, plus a short synthetic combo table. In a partial
 // recovery the first miss is the one saved, so the combo only breaks on the second.
 {

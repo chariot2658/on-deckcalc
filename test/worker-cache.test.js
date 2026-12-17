@@ -23,7 +23,7 @@ const worker = vm.createContext({
       searches++;
       const accuracy = input.accuracy.perfectRate;
       const results = [100, 105].map((p) => ({
-        members: [], snaps: [], chart: { musicId: 11, scoreId: 111 }, accuracy, displayPower: p + input.player.flatBonus,
+        members: [{ id: p }], snaps: [], chart: { musicId: 11, scoreId: 111 }, accuracy, displayPower: p + input.player.flatBonus,
         estScore: 120 - p, // inverse order to catch mixed estimates on replay failure
       }));
       const other = { ...results[0], chart: { musicId: 12, scoreId: 112 }, displayPower: 90 };
@@ -121,6 +121,107 @@ async function main() {
   init();
   assert.ok(!(await search(bonus)).stats.cached);
   assert.equal(runs, 12, "init clears results and samples");
+  // M1 wins both songs on estimates, but the overall list keeps M1 on
+  // song 11 only. M2's best song (12) must not displace M1 there by default.
+  worker.Engine.search = () => {
+    const row = (id, musicId, power, accuracy = 1) => ({
+      members: [{ id }], snaps: [], chart: { musicId, scoreId: 100 + musicId },
+      displayPower: power, accuracy, estScore: Math.floor(power * accuracy),
+    });
+    const best = row(1, 11, 400);
+    return {
+      results: [best, row(2, 12, 350)],
+      songs: [{ ...best }, row(1, 12, 380, 0.98)],
+      gekisou: { rank: 1, justRate: 0.3 },
+    };
+  };
+  init();
+  failPower = 380;
+  const partial = await search();
+  assert.match(partial.scoreError, /112/);
+  assert.ok([...partial.songs, ...partial.results].every((d) => !d.sim), "a failed incumbent keeps all estimates");
+  failPower = null;
+  const ranked = await search();
+  assert.equal(ranked.songs[1].sim.mean, 380);
+  assert.equal(ranked.songs[1].members[0].id, 1);
+  assert.deepEqual(ranked.results.map((d) => d.members[0].id), [1, 2], "the overall list remains distinct");
+  assert.equal(runs, 16, "only three distinct replays plus one retry");
+
+  // If M1's originally favoured chart underperforms, its better replay
+  // belongs on the overall list too. M2 still occupies the second slot.
+  init();
+  worker.Simulate.orderScores = (_s, _id, power) => {
+    const mean = power === 400 ? 330 : power;
+    return { scores: [mean], mean };
+  };
+  const reversed = await search();
+  assert.deepEqual(reversed.results.map((d) => d.members[0].id), [1, 2]);
+  assert.deepEqual(reversed.results[0], reversed.songs[1]);
+  assert.equal(reversed.songs[0].sim.mean, 330);
+
+  await queueAndRetry();
+  await chartCaches();
   console.log("search cache: clock/release, event, player, accuracy, Just, mode, partial failures, LRU and init OK");
 }
+async function queueAndRetry() {
+  init();
+  let loads = 0;
+  worker.Simulate.loadReplay = async () => {
+    if (!loads++) throw new Error("temporary failure");
+    return { loaded: true };
+  };
+  const session = () => vm.runInContext("replaySession()", worker);
+  await assert.rejects(session(), /temporary failure/);
+  assert.ok((await session()).loaded);
+  await session();
+  assert.equal(loads, 2, "release failed loads and share the next successful one");
+
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const order = [];
+  worker.search = worker.savedDecks = async ({ id }) => {
+    order.push(id);
+    if (id === 1) await gate;
+    order.push(-id);
+  };
+  const tasks = ["saved", "search", "saved"].map((type, i) => worker.self.onmessage({ data: { type, id: i + 1 } }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(order, [1]);
+  release();
+  await Promise.all(tasks);
+  assert.deepEqual(order, [1, -1, 2, -2, 3, -3]);
+}
+
+async function chartCaches() {
+  init();
+  const limit = vm.runInContext("CHART_CACHE_LIMIT", worker);
+  const ids = Array.from({ length: limit + 3 }, (_, i) => 111 + i);
+  const charts = vm.runInContext("battle.byScore", worker);
+  for (const id of ids) charts.set(id, {});
+  let scoreIds = [111], keys = ["a"];
+  worker.Engine.comboScope = () => ({ scoreIds, keys, byMusic: new Map() });
+  worker.Engine.comboRankScope = () => ({ scoreIds, keys, pool: [], players: 5 });
+  worker.Engine.scoreScope = () => ({ scoreIds, pairs: [] });
+  worker.Simulate.comboContext = () => ({ countRows: new Map() });
+  const entry = () => ({ b: new Map(keys.map((k) => [k, 1])), timeline: { rows: new Map(keys.map((k) => [k, [1]])) } });
+  worker.Simulate.comboBoosts = entry;
+  worker.Simulate.comboRankChart = (_s, _ctx, id) => ({ tl: { ranges: [id] }, ranges: [] });
+  let calls = 0;
+  const pool = { run(tasks, finish) { calls++; tasks.forEach((_, i) => finish(i, entry())); } };
+  await worker.comboBoostOf(input, 1, pool);
+  assert.equal(calls, 0, "one chart should not start a pool");
+  scoreIds = ids;
+  keys = ["b"];
+  const boosts = await worker.comboBoostOf(input, 2, pool);
+  assert.equal(calls, 1);
+  assert.equal(boosts.byScore.size, ids.length);
+  assert.ok(ids.every((id) => boosts.byScore.get(id).b.has("b")));
+  assert.ok(boosts.byScore.get(111).b.has("a") && boosts.byScore.get(111).timeline.rows.has("a"));
+  const ranks = await worker.comboRankOf(input, 3);
+  assert.ok(ids.every((id) => ranks.byScore.get(id).tl.ranges[0] === id));
+  const measured = await worker.scoreInput(input, 4, true);
+  assert.equal(measured.input.snapSkill.byScore.size, ids.length);
+  for (const cache of ["comboShares", "comboRanks", "snapRates"]) assert.equal(vm.runInContext(cache + ".size", worker), limit);
+}
+
 main().catch((err) => { console.error(err); process.exitCode = 1; });

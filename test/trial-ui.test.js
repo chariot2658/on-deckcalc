@@ -63,7 +63,7 @@ const context = vm.createContext({ document, Engine, Data, window: { scrollTo() 
 const source = require("./scripts.js").appSource();
 const startup = /loadAll\(false\);\s*\}\)\(\);\s*$/;
 assert.match(source, startup, "replace only the final startup call");
-vm.runInContext(source.replace(startup, "Object.assign(globalThis, { state, jumpBack, calculate, calculationKey, saveSettings, startWorker, workerCall, simulateDecks, loadAll });\n})();"), context, { filename: "app.js" });
+vm.runInContext(source.replace(startup, "Object.assign(globalThis, { state, jumpBack, calculate, calculationKey, saveSettings, startWorker, workerCall, runSearch, runSaved, simulateDecks, loadAll });\n})();"), context, { filename: "app.js" });
 
 const { state, jumpBack } = context;
 state.master = { t: { MasterBand: [] }, events: new Map([[8, event]]), musics: new Map() };
@@ -186,11 +186,28 @@ async function checkCalculation() {
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(posted.type, "search");
   assert.equal(posted.input.searchMode, "standard");
+  const progress = { data: { id: posted.id, type: "progress", stage: "orders", done: 2, total: 4 } };
+  elements.set("#run", { disabled: true });
+  state.worker.onmessage(progress);
+  assert.match(elements.get("#run").textContent, /50%/, "progress follows a redrawn button");
   state.settings.maxLevel++;
+  elements.set("#run", { textContent: "計算最佳配隊" });
+  state.worker.onmessage(progress);
+  assert.equal(elements.get("#run").textContent, "計算最佳配隊");
   state.worker.onmessage({ data: { id: posted.id, type: "result", results: [] } });
   await running;
   assert.equal(state.lastResults, null, "discard a late result when inputs change");
   assert.match(results.innerHTML, /請重新計算/);
+  const oldSearch = context.calculate();
+  await new Promise((resolve) => setImmediate(resolve));
+  Engine.arenaRule = () => null;
+  state.settings.mode = "arena";
+  await context.calculate();
+  state.settings.mode = "normal";
+  state.worker.onmessage({ data: { id: posted.id, type: "result", results: [] } });
+  await oldSearch;
+  assert.match(results.innerHTML, /不在賽季/, "an obsolete result cannot erase the missing-rule warning");
+  assert.equal(state.lastResults, null);
   state.replay = {};
   const requests = [];
   state.worker.postMessage = (request) => requests.push(request);
@@ -219,6 +236,16 @@ async function checkCalculation() {
   state.worker.onerror({ message: "worker stopped" });
   await assert.rejects(pending, /worker stopped/);
   assert.equal(state.worker, null);
+  await assert.rejects(context.workerCall({ type: "trialReplay" }), /背景計算無法使用/);
+
+  // A ready message can arrive just before the profile is replaced.
+  context.startWorker({}, "_traditionalChinese");
+  const waitingSearch = assert.rejects(context.runSearch({}, 1), /背景計算已重新啟動/);
+  const waitingSaved = assert.rejects(context.runSaved({}, 1), /背景計算已重新啟動/);
+  state.worker.onmessage({ data: { type: "ready" } });
+  context.startWorker({}, "_traditionalChinese");
+  await Promise.all([waitingSearch, waitingSaved]);
+  assert.equal(posted.type, "init", "the next worker must not see either stale request");
   // Starting a profile load must detach the previous roster immediately.
   // If the network then fails, only retry or profile selection is available.
   for (const id of ["#loading", "#loading-text", "#data-status", ".tabs", "#profileRegion", "#tab-members", "#tab-settings"]) {
@@ -239,9 +266,15 @@ async function checkCalculation() {
   const oldWorker = state.worker;
   let stopped = false;
   oldWorker.terminate = () => { stopped = true; };
-  const waiting = assert.rejects(state.workerReady, /worker restarted/);
-  const task = assert.rejects(context.workerCall({ type: "search" }), /worker restarted/);
+  const waiting = assert.rejects(state.workerReady, /背景計算已重新啟動/);
+  const task = assert.rejects(context.workerCall({ type: "search" }), /背景計算已重新啟動/);
+  state.filters.m.q = "old";
+  state.trial.scoreId = 10003803;
+  state.trial.mixTargets.just = 11;
   const older = context.loadAll(false);
+  assert.equal(state.trial.scoreId, 0);
+  assert.equal(state.trial.mixTargets.just, 0);
+  assert.equal(state.filters.m.q, "");
   assert.ok(stopped && elements.get(".tabs").hidden);
   assert.equal(state.master, null);
   assert.equal(state.roster, null);

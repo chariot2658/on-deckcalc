@@ -34,6 +34,27 @@ const full = {
   members: [...base.master.memberCards.keys()].map((id) => ({ id, level: 1, gekisouSkillLevel: 5 })),
   snaps: [...base.master.snaps.keys()].map((id) => ({ id, level: 1, rank: 5 })),
 };
+// JUST skills can be dormant until a snap converts a Perfect. Keep all
+// five distinct characters even if only one mission has eligible members.
+const justOnly = {
+  ...base, targets: {}, justRate: 0, musicIds: [100038],
+  members: full.members.filter((v) => [51, 55, 56, 62, 84].includes(v.id)),
+  snaps: full.snaps.filter((s) => s.id === 52),
+};
+const converted = E.trialHelper(justOnly);
+assert.equal(converted.slots.length, 5);
+assert.equal(converted.coreSnapCount, 1);
+assert.equal(converted.deckChart.estimate.byGoal.just.max, 100);
+assert.equal(E.trialHelper({ ...justOnly, snaps: [] }).deckChart.estimate.byGoal.just.max, 0);
+
+// No mixed chart or no battle ranges: preserve the raw card ranking.
+for (const fallback of [{ maxLevel: 25, musicIds: [100038], difficulties: ["expert"] }, { battle: null }]) {
+  const out = E.trialHelper({ ...full, ...fallback });
+  assert.equal(out.deckChart, null);
+  assert.equal(out.coreSnapCount, 5);
+  assert.ok(out.allMembers.some((c) => c.score > 0));
+  assert.ok(out.allSnaps.some((s) => s.score > 0));
+}
 for (const justRate of [0, 0.05, 0.15, 1]) {
   for (const goal of ["mixed", "just", "combo", "luck"]) {
     const result = E.trialHelper({ ...full, goal, justRate });

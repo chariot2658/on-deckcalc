@@ -13,6 +13,10 @@ let session = null; // Promise of a ReplaySession, loaded on the first simulatio
 // Decks go back without engine views.
 const slim = Engine.plainDeck;
 
+// Searches share mutable measurement caches and each owns a helper pool.
+// Run one at a time. Preview and trial requests can still interleave.
+let searchQueue = Promise.resolve();
+
 self.onmessage = (e) => {
   const msg = e.data;
   try {
@@ -44,10 +48,12 @@ self.onmessage = (e) => {
       searchResults = new Map();
       recordCache = null;
       self.postMessage({ type: "ready" });
-    } else if (msg.type === "search") {
-      search(msg);
-    } else if (msg.type === "saved") {
-      savedDecks(msg);
+    } else if (msg.type === "search" || msg.type === "saved") {
+      const job = msg.type === "search" ? search : savedDecks;
+      searchQueue = searchQueue.then(() => job(msg)).catch((err) => {
+        self.postMessage({ type: "error", id: msg.id, message: String(err.message || err) });
+      });
+      return searchQueue;
     } else if (msg.type === "simulate") {
       simulate(msg);
     } else if (msg.type === "trialReplay") {
@@ -88,7 +94,11 @@ async function trialReplay({ id, scoreId, members, snaps, justRate, targets }) {
 
 const replaySession = () => {
   if (!replay) throw new Error("music-data.json has no replay data");
-  if (!session) session = Simulate.loadReplay(replay.musicDataUrl, replay.pointer);
+  if (!session) {
+    const load = Simulate.loadReplay(replay.musicDataUrl, replay.pointer);
+    session = load;
+    load.catch(() => { if (session === load) session = null; });
+  }
   return session;
 };
 
@@ -146,8 +156,7 @@ async function arenaBattleOf(input, chartIds, id, pool = null) {
   let done = 0;
   const report = () => self.postMessage({ type: "progress", id, stage: "arena", done, total: todo.length });
   report();
-  const own = pool ? null : helperPool(todo.length);
-  const helpers = pool || own;
+  const helpers = todo.length > 1 ? pool || helperPool(todo.length) : null;
   try {
     if (helpers) {
       await helpers.run(
@@ -163,7 +172,7 @@ async function arenaBattleOf(input, chartIds, id, pool = null) {
   } catch (err) {
     console.warn("arena helpers failed", err);
   } finally {
-    if (own) own.close();
+    if (helpers && helpers !== pool) helpers.close();
   }
   const left = todo.filter((sid) => !ab.byScore.has(sid));
   if (left.length) {
@@ -268,10 +277,14 @@ async function engineInput(msg, pool = null) {
   return input;
 }
 
+// Keep about one full catalogue per measurement cache. A search retains
+// its own references, so evicting a chart never truncates the active scope.
+const CHART_CACHE_LIMIT = 512;
+
 // COMBO count-up shares (Simulate.comboBoosts) by "scoreId|rank:justRate", measured once per chart and key.
 const comboShares = new Map();
 // Engine search input `comboBoost` for a multiplayer live: {byScore, byMusic}, or null. Progress: stage "combo". The
-// charts go to helpers (`pool`, or its own) when there are any.
+// charts go to helpers (`pool`, or its own) when there are two or more.
 async function comboBoostOf(input, id, pool = null) {
   const multi = input.mode === "normal" && input.multi && input.multi.players >= 1 ? input.multi : null;
   const cx = gekisouCtx(input);
@@ -280,10 +293,10 @@ async function comboBoostOf(input, id, pool = null) {
   const scope = Engine.comboScope(input);
   if (!scope) return null;
   const bt = Engine.battleRates(battle, Engine.gekisouRanks(multi), multi.justRate);
-  const byScore = new Map();
   const keyOf = (sid) => cx.key + sid + "|" + Engine.gekisouKey(bt);
+  const byScore = new Map(scope.scoreIds.map((sid) => [sid, recent(comboShares, keyOf(sid))]));
   const todo = scope.scoreIds.filter((sid) => {
-    const e = comboShares.get(keyOf(sid));
+    const e = byScore.get(sid);
     return !e || scope.keys.some((k) => !e.b.has(k));
   });
   // The rank as Simulate.comboBoostsWith takes it, with the chart's bonus percents for averaged ranks.
@@ -291,17 +304,24 @@ async function comboBoostOf(input, id, pool = null) {
   let done = 0;
   const measured = new Set();
   const finish = (sid, entry) => {
-    comboShares.set(keyOf(sid), entry);
+    const previous = comboShares.get(keyOf(sid));
+    if (previous && previous !== entry) {
+      // Helpers return a structured clone. Keep both the measured boosts
+      // and their per-skill timeline rows when extending an existing chart.
+      for (const [k, v] of previous.b) if (!entry.b.has(k)) entry.b.set(k, v);
+      for (const [k, v] of previous.timeline?.rows || []) if (!entry.timeline.rows.has(k)) entry.timeline.rows.set(k, v);
+    }
+    byScore.set(sid, entry);
+    remember(comboShares, keyOf(sid), entry, CHART_CACHE_LIMIT);
     measured.add(sid);
     self.postMessage({ type: "progress", id, stage: "combo", done: ++done, total: todo.length });
   };
-  const own = pool ? null : helperPool(todo.length);
-  const helpers = pool || own;
+  const helpers = todo.length > 1 ? pool || helperPool(todo.length) : null;
   try {
-    if (helpers && todo.length) {
+    if (helpers) {
       await helpers.run(
         todo.map((sid) => {
-          const entry = comboShares.get(keyOf(sid));
+          const entry = byScore.get(sid);
           const ctx = Simulate.comboContext(master, scope.keys.concat(entry ? [...entry.b.keys()] : []), scope.support, scope.idle);
           return { type: "combo", scoreId: sid, ctx, bt: btOf(sid), keys: scope.keys, entry, patch: cx.patch };
         }),
@@ -312,12 +332,11 @@ async function comboBoostOf(input, id, pool = null) {
   } catch (err) {
     console.warn("COMBO count-up helpers failed", err);
   } finally {
-    if (own) own.close();
+    if (helpers && helpers !== pool) helpers.close();
   }
   const left = todo.filter((sid) => !measured.has(sid));
   const s = left.length ? await cx.session() : null;
-  for (const sid of left) finish(sid, Simulate.comboBoosts(s, master, btOf(sid), sid, scope.keys, scope.support, scope.idle, comboShares.get(keyOf(sid))));
-  for (const sid of scope.scoreIds) byScore.set(sid, comboShares.get(keyOf(sid)));
+  for (const sid of left) finish(sid, Simulate.comboBoosts(s, master, btOf(sid), sid, scope.keys, scope.support, scope.idle, byScore.get(sid)));
   return { byScore, byMusic: new Map([...scope.byMusic].map(([mid, sid]) => [mid, byScore.get(sid)])) };
 }
 
@@ -345,10 +364,13 @@ async function comboRankOf(input, id, pool = null) {
   const opp = scope.pool.filter((c) => poolKeys.includes(c.key));
   const own = scope.keys.filter(supported);
   const keyOf = (sid) => cx.key + sid + "|" + (input.arena ? input.arena.bandId : 0);
-  const todo = scope.scoreIds.filter((sid) => !comboRanks.has(keyOf(sid)));
+  const charts = new Map(scope.scoreIds.map((sid) => [sid, recent(comboRanks, keyOf(sid))]));
+  const todo = scope.scoreIds.filter((sid) => !charts.get(sid));
   let done = 0;
   const finish = (sid, out) => {
-    comboRanks.set(keyOf(sid), { tl: { ranges: out.tl.ranges }, ranges: out.ranges });
+    const entry = { tl: { ranges: out.tl.ranges }, ranges: out.ranges };
+    charts.set(sid, entry);
+    remember(comboRanks, keyOf(sid), entry, CHART_CACHE_LIMIT);
     self.postMessage({ type: "progress", id, stage: "rank", done: ++done, total: todo.length });
   };
   if (todo.length) {
@@ -363,14 +385,14 @@ async function comboRankOf(input, id, pool = null) {
     } finally {
       if (helpers && helpers !== pool) helpers.close();
     }
-    const left = todo.filter((sid) => !comboRanks.has(keyOf(sid)));
+    const left = todo.filter((sid) => !charts.get(sid));
     const s = left.length ? await cx.session() : null;
     for (const sid of left) finish(sid, Simulate.comboRankChart(s, ctx, sid, opp));
   }
   const rows = own.length ? Simulate.comboContext(master, own, scope.support, scope.idle).countRows : new Map();
   const byScore = new Map();
   for (const sid of scope.scoreIds) {
-    const e = comboRanks.get(keyOf(sid));
+    const e = charts.get(sid);
     byScore.set(sid, { tl: { rows, ranges: e.tl.ranges }, ranges: e.ranges });
   }
   return { players: scope.players, byScore };
@@ -486,7 +508,7 @@ async function search(msg) {
       self.postMessage({
         type: "result", id: msg.id, error: out.error || null, results: out.results.map(slimResult),
         songs: [], rate: out.rate, gekisou: null, random: false, skip: true, skipRank: out.skipRank, skipAuto: true,
-        recordDeck: slimResult(out.recordDeck), recordSongCount: out.recordSongCount,
+        recordDeck: out.recordDeck ? slimResult(out.recordDeck) : null, recordSongCount: out.recordSongCount,
         medianSkip: out.medianSkip, unplayedSkip: out.unplayedSkip,
         stats: { ...out.stats, ms: Date.now() - started, recordCached: !!cached },
         snapSkills: cached ? cached.snapSkills : !!recIn.snapSkill, snapError, recordError, rewardError: null, replayedRewards: false, measuredSongs: null,
@@ -542,7 +564,13 @@ async function search(msg) {
     if (scoreReplay && out.results.length) {
       const cx = gekisouCtx(input);
       try {
-        const tasks = out.results.map((d) => {
+        // The overall list keeps each member set on only its best song.
+        // Defend the incumbent on every song challenged by that list. The
+        // replay batch also deduplicates equal formations in distinct objects.
+        const represented = new Set(out.results.map((d) => d.chart.musicId));
+        const incumbents = input.compareSongs ? (out.songs || []).filter((d) => represented.has(d.chart.musicId)) : [];
+        const candidates = [...new Set([...out.results, ...incumbents])];
+        const tasks = candidates.map((d) => {
           const { members, snaps } = slim(d);
           const gekisou = { ...out.gekisou, justBoost: Engine.deckJustBoost(d, out.gekisou.justRate) };
           return orderTask(cx, { scoreId: d.chart.scoreId, power: d.displayPower, members, snaps,
@@ -551,14 +579,16 @@ async function search(msg) {
         const sims = await replayTasks(tasks, cx, msg.id, pool);
         requireReplays(tasks, sims);
         // Only change the ranking once every candidate has comparable scores.
-        out.results.forEach((d, i) => { d.sim = sims[i]; });
-        out.results.sort((a, b) => b.sim.mean * b.accuracy - a.sim.mean * a.accuracy);
-        // A different formation or difficulty can win after replay. Keep the
-        // best replayed entry for each represented song, including candidates
-        // below the displayed top K. Other songs keep their search estimates.
-        if (input.compareSongs && out.songs?.length) {
-          const winners = new Map();
-          for (const d of out.results) if (!winners.has(d.chart.musicId)) winners.set(d.chart.musicId, d);
+        candidates.forEach((d, i) => { d.sim = sims[i]; });
+        const score = (d) => d.sim.mean * d.accuracy;
+        candidates.sort((a, b) => score(b) - score(a));
+        out.results = bestByMembers(candidates);
+        if (incumbents.length) {
+          const winners = new Map(incumbents.map((d) => [d.chart.musicId, d]));
+          for (const d of candidates) {
+            const previous = winners.get(d.chart.musicId);
+            if (previous && score(d) > score(previous)) winners.set(d.chart.musicId, d);
+          }
           out.songs = out.songs.map((d) => winners.get(d.chart.musicId) || d);
         }
       } catch (err) {
@@ -629,6 +659,18 @@ function slimResult(d) {
   // Internal chart alternatives carry member/snap views and often duplicate decks sent elsewhere in the result.
   const { chartCandidates: _charts, ...result } = d;
   return slim(result);
+}
+
+// One song per five-member set, after comparing all of its replayed
+// formations and difficulties. A different song can win after settlement.
+function bestByMembers(ranked) {
+  const seen = new Set();
+  return ranked.filter((d) => {
+    const id = d.members.map((v) => v.id).sort().join(",");
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
 }
 
 function rankSummary(dist) {
@@ -723,14 +765,8 @@ async function rerankRewards(input, out, id, pool) {
     return { results: results.map((r) => r.deck), songs: results[0].songs, replayedRewards };
   }
   const ranked = [...scored.values()].sort(cmp);
+  const results = bestByMembers(ranked);
   const seen = new Set();
-  const results = ranked.filter((d) => {
-    const id = d.members.map((v) => v.id).sort().join(",");
-    if (seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
-  seen.clear();
   const songs = input.compareSongs ? ranked.filter((d) => {
     if (seen.has(d.chart.musicId)) return false;
     seen.add(d.chart.musicId);
@@ -817,8 +853,11 @@ async function scoreInput(base, id, every, pool = null, allSongs = false) {
   const scope = Engine.scoreScope(input, every ? (input.chartCandidateMargin || 0) : budget.scoreChartMargin);
   const todo = scope.scoreIds.map((sid) => {
     const k = sid + "|" + gkKey;
-    if (!snapRates.has(k)) snapRates.set(k, new Map());
-    const have = snapRates.get(k);
+    let have = recent(snapRates, k);
+    if (!have) {
+      have = new Map();
+      remember(snapRates, k, have, CHART_CACHE_LIMIT);
+    }
     return { sid, have, pairs: scope.pairs.filter((p) => p.keys.some((k) => !have.has(k))) };
   });
   const charts = todo.filter((t) => t.pairs.length).map((t) => {
@@ -1188,7 +1227,8 @@ async function savedDecks(msg) {
               items: js.map((it) => ({ power: it.power, perf: it.perf, seeds: seedsOf(sid), total: it.total, from: it.from })),
             })),
             (k, out) => {
-              tasks[k][1].forEach((it, t) => it.scores.push(...out[t]));
+              // A sample is identified by its seed/order index, even on retry.
+              tasks[k][1].forEach((it, t) => out[t].forEach((score, i) => { it.scores[it.from + i] = score; }));
               busy[k] = 0;
               for (const it of tasks[k][1]) runs += it.total - it.from;
               report();

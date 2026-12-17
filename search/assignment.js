@@ -287,7 +287,10 @@
             }
           }
         }
+        const required = fixed && fixed.required[j];
         for (let mask = 0; mask < 32; mask++) {
+          // Only the new layer contains this window snap.
+          if (required) s1[mask].clear();
           if (!added[mask]) continue;
           for (const [prof, l] of added[mask]) {
             const old = s1[mask].get(prof);
@@ -462,7 +465,7 @@
   function bestAssignmentK(W, nSnaps, mk, k, fixed = null) {
     // A required snap can be far below a slot's five largest weights. Always
     // include it, even if no slot accepts it (the result must then be -Infinity).
-    const use = fixed ? Uint8Array.from(fixed.required) : new Uint8Array(nSnaps);
+    const use = fixed ? Uint8Array.from(fixed.required, Boolean) : new Uint8Array(nSnaps);
     for (let i = 0; i < 5; i++) {
       // At k = 0 or 5 only one class can appear in a feasible assignment.
       const first = k === 5 ? 1 : 0;
@@ -508,7 +511,7 @@
     // In any feasible assignment the first required snap occupies one eligible
     // slot. Even if we ignore collisions it costs at least its smallest loss
     // against the best snap in the same window class. Ignore further requirements.
-    const forced = fixed ? fixed.required.indexOf(true) : -1;
+    const forced = fixed ? fixed.required.findIndex(Boolean) : -1;
     let loss = forced < 0 ? 0 : Infinity;
     let a = 0;
     const gain = [];

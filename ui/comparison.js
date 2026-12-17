@@ -7,11 +7,6 @@ function createDeckComparison(deps) {
   const close = (a, b) => Math.abs(a - b) < 1e-8;
   const diffText = (a, b) => close(a, b) ? "0"
     : (a < b ? "−" : "+") + (Math.abs(a - b) < 0.005 ? "<0.01" : amount(Math.abs(a - b)));
-  const scoreShown = (d, value) => d.sim || d.simPay ? Math.round(value) : Math.floor(value);
-  // Compare the same rounded replay score that appears on the deck. A
-  // missing replay is not a measured correction of zero.
-  const replayDelta = (d, shown) => (d.sim || d.simPay) && Number.isFinite(shown) && Number.isFinite(d.estScore)
-    ? shown - d.estScore : null;
   const liveValue = (v, objective) => objective === "items" ? v.items : v.points + v.cpPoints;
 
   // simPay.rankDist is an array of [rank, probability]. Search and settled single-song
@@ -34,10 +29,16 @@ function createDeckComparison(deps) {
     const score = scoreMode && pay ? pay.value
       : replayScore != null ? replayScore * (d.accuracy ?? 1)
       : scoreMode ? (d.score ?? d.estScore) : d.estScore;
+    // Saved decks without a replay also carry simPay, filled with
+    // estimates. Never report a rounding difference as a replay correction.
+    const replayed = d.sim || (pay && out.simulated !== false);
+    const shown = replayed ? Math.round(score) : d.estScore ?? Math.floor(score);
+    const correction = scoreMode && replayed && Number.isFinite(shown) && Number.isFinite(d.estScore)
+      ? shown - d.estScore : null;
     const perLive = liveValue({ points, items, cpPoints }, objective);
     return {
       points, items, cp, cpPoints, dist, rank, score, perLive,
-      correction: scoreMode ? replayDelta(d, scoreShown(d, score)) : null,
+      shown, correction,
       value: scoreMode ? score : perLive / (d.minutes || 1),
     };
   }
@@ -56,10 +57,10 @@ function createDeckComparison(deps) {
     const { title, unit } = metric(out);
     const scoreMode = out.input.objective === "score";
     const items = out.input.objective === "items";
-    if (!b) return `${left} 的${title}為 ${amount(scoreMode ? scoreShown(a, x.value) : x.value)} ${unit}。`;
+    if (!b) return `${left} 的${title}為 ${amount(scoreMode ? x.shown : x.value)} ${unit}。`;
     const y = outcome(b, out);
     const delta = Math.abs(x.value - y.value);
-    const shownDelta = Math.abs(scoreShown(a, x.value) - scoreShown(b, y.value));
+    const shownDelta = Math.abs(x.shown - y.shown);
     const val = scoreMode ? (shownDelta ? amount(shownDelta) : "不到 1") : delta < 0.005 ? "不到 0.01" : amount(delta);
     const more = x.value > y.value;
     const lead = more ? left : right;
@@ -173,7 +174,7 @@ function createDeckComparison(deps) {
       if (!Number.isFinite(v) || !Number.isFinite(w)) return;
       row(label, amount(v) + suffix, amount(w) + suffix, diffText(v, w) + diffSuffix);
     };
-    if (scoreMode) numbers(title, scoreShown(a, x.value), scoreShown(b, y.value));
+    if (scoreMode) numbers(title, x.shown, y.shown);
     else numbers(title, x.value, y.value, " " + unit);
     if (a.chart || b.chart) row("歌曲與難度", chart(a), chart(b));
     if (out.input.perMinute) {
@@ -243,8 +244,8 @@ function createDeckComparison(deps) {
     const label = out.skipAuto ? "比較跳過隊" : "比較隊伍";
     const { unit } = metric(out);
     const value = (d) => {
-      const v = outcome(d, out).value;
-      return amount(out.input.objective === "score" ? scoreShown(d, v) : v);
+      const v = outcome(d, out);
+      return amount(out.input.objective === "score" ? v.shown : v.value);
     };
     const select = (side, initial, title) => `<label>${title}
       <select id="compare-${side}">${ds.map((d, i) => `<option value="${i}" ${i === initial ? "selected" : ""}>#${i + 1} · ${value(d)} ${unit} · ${esc(name("member", d.members[2]))}</option>`).join("")}</select></label>`;
@@ -281,7 +282,7 @@ function createDeckComparison(deps) {
     details.ontoggle = () => { if (details.open) update(); };
   }
 
-  return { outcome, replayDelta, metric, explain, formation, table, panel, bind };
+  return { outcome, metric, explain, formation, table, panel, bind };
 }
 
 if (typeof module !== "undefined" && module.exports) module.exports = createDeckComparison;

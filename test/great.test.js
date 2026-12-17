@@ -99,6 +99,53 @@ for (const id of [26, 66, 89]) assert.ok(gkCards.includes(id));
 const snapsOf = (ids, rank = 5) => ids.map((id) => ({ id, rank, level: 1 }));
 const room = { ...imperfect, musicIds: [100001], battle: shared.battle,
   multi: { players: 5, pickSong: true, gekisouRank: 3, justRate: 0.5 } };
+// Synthetic same-character variants with equal stats and categories. The
+// unconditional skill wins alone. Perfect-only gains more in the COMBO
+// range, though snap 89 gives both cards the same optimistic pairing bound.
+{
+  const master = { ...m, memberCards: new Map(m.memberCards), liveSkillEffects: new Map(m.liveSkillEffects), liveSkills: new Map(m.liveSkills) };
+  const card = m.memberCards.get(32);
+  for (const [id, skill, value] of [[990, 1, 8700], [991, 4, 10000]]) {
+    master.memberCards.set(id, { ...card, _id: id, _liveSkillID: id });
+    master.liveSkills.set(id, m.liveSkills.get(card._liveSkillID));
+    const effect = m.liveSkillEffects.get(skill + ":1")[0];
+    master.liveSkillEffects.set(id + ":1", [{ ...effect, _liveSkillID: id, _effectValue: value }]);
+  }
+  const run = (ids, snaps) => E.search({
+    ...room, master, musicIds: [100038], maxLevel: 40, accuracy: { perfectRate: 0.7 },
+    members: [...members.slice(1), ...ids.map((id) => ({ id, level: 1 }))], snaps: snapsOf(snaps),
+  }).results[0];
+  assert.ok(run([990], []).score > run([991], []).score);
+  const winner = run([991], [89]);
+  assert.ok(winner.score > run([990], [89]).score);
+  assert.equal(run([990, 991], [89]).score, winner.score);
+}
+
+// A score search that has no AP skill measurement must not debit a ramp
+// that contributed nothing. Great conversions still apply on their own.
+{
+  const q = { ...base, musicIds: [100001], accuracy: { perfectRate: 0.8 } };
+  const score = (ids) => E.search({ ...q, snaps: snapsOf(ids) }).results[0];
+  assert.equal(score([76]).scoreRate, score([]).scoreRate);
+  assert.equal(score([76]).greatScale, score([]).greatScale);
+}
+
+// Force a sizeable measured snap contribution on both charts. The HARD
+// candidate is within 5% only if its fixed formation gets the full rate.
+{
+  const q = { ...base, musicIds: [100001], accuracy: { perfectRate: 0.8 }, snaps: snapsOf([76]),
+    difficulties: ["hard", "expert"], compareSongs: true, songTopK: 2, chartCandidateMargin: 0.05 };
+  const keys = E.scoreScope(q).pairs.flatMap((pair) => pair.keys);
+  q.snapSkill = { byScore: new Map([10000102, 10000103].map((id) => [id, new Map(keys.map((k) => [k, 1]))])) };
+  const both = E.search(q).songCandidates[0].chartCandidates;
+  assert.equal(both.length, 2);
+  for (const difficulty of q.difficulties) {
+    const one = E.search({ ...q, difficulties: [difficulty] }).results[0];
+    const alt = both.find((d) => d.chart.scoreId === one.chart.scoreId);
+    assert.deepEqual(E.plainDeck(alt).snaps, E.plainDeck(one).snaps);
+    for (const key of ["estScore", "snapScore", "accuracy", "greatScale"]) assert.equal(alt[key], one[key], key);
+  }
+}
 const only89 = { ...room, snaps: snapsOf([89]) };
 assert.ok(E.search(only89).results[0].greatScore > 0);
 for (const override of [{ musicIds: [100054] }, { multi: null }, { accuracy: { perfectRate: 1 } }]) {
@@ -234,6 +281,14 @@ async function main() {
     [100001, [26, 66, 89, 31, 37], 5, 0.9], [100017, [66], 5, 0.9], [100106, [26], 5, 0.9],
   ]) {
     const req = { ...room, musicIds: [musicId], snaps: snapsOf(ids, rank), accuracy: { perfectRate: rate } };
+    // The replay below includes 89's AP ramp. Supply its measured baseline
+    // to both searches when checking how many steps conversions recover.
+    if (ids.includes(89)) {
+      const scoreId = musicId * 100 + 3;
+      const measured = S.snapSkillRates(session, m, scoreId, E.scoreScope(req).pairs,
+        { ranks: [3, 3, 3], justTypes: m.justTypes, justRate: room.multi.justRate });
+      req.snapSkill = { byScore: new Map([[scoreId, measured]]) };
+    }
     const d = E.search(req).results[0], d0 = E.search({ ...req, master: without }).results[0];
     const plain = E.plainDeck(d);
     const plain0 = E.plainDeck(d0);
