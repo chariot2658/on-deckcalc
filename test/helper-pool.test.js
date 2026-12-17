@@ -48,6 +48,7 @@ async function checkReplayHelper() {
         return () => 7;
       },
       orderScores: (_s, _id, _power, _perf, _g, run) => run(),
+      rewardScores: require("../simulate.js").rewardScores,
     },
   });
   vm.runInContext(read("simworker.js"), helper);
@@ -56,6 +57,16 @@ async function checkReplayHelper() {
   await send("orderScores", 1);
   assert.deepEqual(replies.map((r) => [r.type, r.out]), [["done", null], ["done", 7]]);
   assert.equal(loads, 1, "a missing chart must not discard the session");
+  // The message chooses a cache key, never the callable. A non-function
+  // must be replaced before rewardScores passes it to sampleScores.
+  const cache = vm.runInContext("runners", helper);
+  const key = cache.keys().next().value;
+  cache.set(key, { invalid: true });
+  await helper.self.onmessage({ data: { type: "rewardScores", scoreId: 1, samples: 2, replay: {} } });
+  assert.equal(replies.at(-1).type, "done", replies.at(-1).message);
+  assert.deepEqual(replies.at(-1).out.scores, [7, 7]);
+  assert.equal(typeof cache.get(key), "function");
+  assert.equal(loads, 1);
   await send("samples", 0);
   assert.match(replies.at(-1).message, /missing chart/);
   await send("unknown", 1);

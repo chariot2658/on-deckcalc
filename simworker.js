@@ -46,19 +46,18 @@ self.onmessage = async (e) => {
       const g = msg.gekisou;
       const key = sk + "|" + msg.scoreId + "|" + (g ? g.ranks.join(",") + ":" + g.justRate + (g.mean ? ":" + JSON.stringify(g.mean) : "") + (g.justBoost ? ":" + JSON.stringify(g.justBoost) : "") +
         (g.rankModel ? ":" + JSON.stringify([g.rankModel.players, g.rankModel.ranges]) : "") : "");
-      let run = runners.get(key);
-      if (!run) {
-        try {
-          run = Simulate.chartRunner(s, msg.scoreId, g);
-        } catch (err) {
-          // Match orderScores on the main worker. A missing chart should
-          // leave the helper available for other songs in this batch.
-          if (msg.type !== "orderScores") throw err;
-          self.postMessage({ type: "done", out: null });
-          return;
-        }
-        runners.set(key, run);
+      const cachedRun = runners.get(key);
+      let run;
+      try {
+        run = typeof cachedRun === "function" ? cachedRun : Simulate.chartRunner(s, msg.scoreId, g);
+      } catch (err) {
+        // Match orderScores on the main worker. A missing chart should
+        // leave the helper available for other songs in this batch.
+        if (msg.type !== "orderScores") throw err;
+        self.postMessage({ type: "done", out: null });
+        return;
       }
+      if (run !== cachedRun) runners.set(key, run);
       if (msg.type === "rewardScores" || msg.type === "orderScores") {
         const out = msg.type === "orderScores"
           ? Simulate.orderScores(s, msg.scoreId, msg.power, msg.perf, g, run)
