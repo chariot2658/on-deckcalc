@@ -237,11 +237,16 @@ for (const mode of ["normal", "challenge"]) {
         const live = E.liveSkillRate(m, [v], sid, sw);
         const restricted = E.liveSkillTerms(m, v, sw.kinds).reduce((a, [q, f]) =>
           a + (sw.kinds[q].effectType === 2004 ? w[q] * f : 0), 0);
+        // In this fixture the measured gains are all extensions. Only #39
+        // needs Perfect throughout. The converter ends at five seconds, so
+        // the extension retains 1-p instead of the usual Great-adjusted keep.
+        assert.ok(restricted === 0 || restricted === live);
+        const extensionKeep = restricted ? 1 - p : keep;
         return [v, new Map(svs.map((s) => {
           const measured = snapSkill?.byScore.get(sid).get(E.snapSkillKey(m, v, s)) || 0;
           const caught = catches.get(s);
           const extra = 0.2 * (w[0] + live) * caught - 0.8 * restricted * (p - caught);
-          return [s, live + measured + extra / keep];
+          return [s, live + (measured * extensionKeep + extra) / keep];
         }))];
       }))];
     }));
