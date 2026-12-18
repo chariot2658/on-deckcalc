@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const E = require("../engine.js");
 const S = require("../simulate.js");
-const { greatChance, convertedFraction, extraGreats, rampSteps } = require("../core/accuracy.js")();
+const { greatChance, convertedFraction, extraGreats, tailGreats, rampSteps } = require("../core/accuracy.js")();
 const root = path.join(__dirname, "../..");
 const raw = Object.fromEntries(E.TABLES.map((t) => [t, require(path.join(root, "moenotes-masterdata/hk-tw-mo", t + ".json"))]));
 const m = E.buildMaster(raw, "_traditionalChinese");
@@ -41,22 +41,26 @@ for (const p of [0, 0.02, 0.25, 1]) for (const budget of [0, 1, 3, 8]) {
 // Enumerate Great positions independently of the capped-binomial calculation.
 for (const p of [0, 0.02, 0.3, 1]) for (const a of [0, 2, 5]) {
   for (const h of [1, 3, 10]) for (const l of [0, 2, 5]) {
-    let want = 0;
-    for (let mask = 0; mask < 1 << (a + 4); mask++) {
-      let budget = h, left = l, probability = 1, extra = 0;
-      for (let i = 0; i < a + 4; i++) {
+    // Two more notes land in an extension. Only COMBO charges still apply.
+    let want = 0, tail = 0;
+    for (let mask = 0; mask < 1 << (a + 6); mask++) {
+      let budget = h, left = l, probability = 1, extra = 0, extended = 0;
+      for (let i = 0; i < a + 6; i++) {
         const great = mask & (1 << i);
         probability *= great ? p : 1 - p;
         if (!great) continue;
-        if (i >= a && left > 0) left--;
+        if (i >= a && i < a + 4 && left > 0) left--;
         else if (budget > 0) {
           budget--;
-          if (i >= a) extra++;
+          if (i >= a + 4) extended++;
+          else if (i >= a) extra++;
         }
       }
       want += probability * extra;
+      tail += probability * extended;
     }
     assert.ok(Math.abs(extraGreats(a, 4, p, h, l) - want) < 1e-11);
+    assert.ok(Math.abs(tailGreats(a, 4, 2, p, h, l) - tail) < 1e-11);
   }
 }
 const single = { ...base, musicIds: [100054], snaps: team(1) };
@@ -69,6 +73,22 @@ assert.ok(d.greatScore > 0 && d.snapScore === d.greatScore);
 assert.ok(d.accuracy > 0.98 && d.accuracy < 1);
 const noSnaps = E.search({ ...imperfect, snaps: [] }).results[0];
 assert.ok(noSnaps.accuracy < 0.98, "Perfect-only skills lose more than the base Great discount");
+// A measured extension worth exactly 1 point per power on AP isolates the
+// paired member's skill. A Great gets no Perfect-only bonus, but keeps 80%
+// of an ordinary score-up. The same correction must reach AP replay samples.
+for (const [id, retained] of [[60, 0.7], [59, 0.94]]) {
+  const snap = { id: 61, rank: 5, level: 1 };
+  const v = E.memberView(m, members.find((o) => o.id === id), {});
+  const key = E.snapSkillKey(m, v, E.snapView(m, snap));
+  const run = (gain, perfectRate) => E.search({
+    ...single, snaps: [snap], accuracy: { perfectRate },
+    snapSkill: { byScore: new Map([[10005403, new Map([[key, gain]])]]) },
+  }).results[0];
+  const deck = run(1, 0.7);
+  assert.equal(deck.members[deck.snaps.findIndex(Boolean)].id, id);
+  assert.ok(Math.abs(deck.scoreRate - run(0, 0.7).scoreRate - retained) < 1e-10);
+  assert.ok(Math.abs(deck.scoreRate / run(1, 1).scoreRate - deck.accuracy) < 1e-10);
+}
 const threshold = { scoreId: d.chart.scoreId, thresholds: [[2, 0], [3, 9810]] };
 const pay = E.rewardModel({ ...imperfect, objective: "points", event: m.events.get(1) }, threshold);
 assert.deepEqual(pay([10000], 0, 0).rankDist, [[2, 1]]);
@@ -272,18 +292,19 @@ async function main() {
 
   // Remove only the COMBO converter. In particular, keep 89's score-up ramp
   // and the paired regular conversions on 26/66 on both sides.
-  const converters = new Set([56, 61, 64]);
+  const converters = new Set([56, 61, 64, 65]);
   const without = { ...m, gekisouSupportSkillEffects: new Map([...m.gekisouSupportSkillEffects]
     .filter(([key]) => !converters.has(parseInt(key, 10)))) };
   for (const [musicId, ids, rank, rate] of [
     [100001, [26], 1, 0.9], [100001, [26], 5, 0.9], [100001, [66], 1, 0.98],
     [100001, [89], 5, 0.9], [100001, [26, 66, 89, 31, 37], 1, 0.98],
+    [100001, [94], 5, 0.9], [100001, [26, 66, 89, 94, 96], 5, 0.9],
     [100001, [26, 66, 89, 31, 37], 5, 0.9], [100017, [66], 5, 0.9], [100106, [26], 5, 0.9],
   ]) {
     const req = { ...room, musicIds: [musicId], snaps: snapsOf(ids, rank), accuracy: { perfectRate: rate } };
-    // The replay below includes 89's AP ramp. Supply its measured baseline
-    // to both searches when checking how many steps conversions recover.
-    if (ids.includes(89)) {
+    // Include the same measured AP baseline for 89's ramp and 96's extension
+    // on both sides. Keep 96's ordinary converter active in the replay.
+    if (ids.includes(89) || ids.includes(96)) {
       const scoreId = musicId * 100 + 3;
       const measured = S.snapSkillRates(session, m, scoreId, E.scoreScope(req).pairs,
         { ranks: [3, 3, 3], justTypes: m.justTypes, justRate: room.multi.justRate });

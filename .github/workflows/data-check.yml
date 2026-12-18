@@ -34,7 +34,9 @@ jobs:
         with:
           node-version: 22
       - name: 離線回歸測試
-        run: node test/run.js --offline
+        run: |
+          node test/run.js --offline
+          python3 -I test/build-music-data.test.py
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 60

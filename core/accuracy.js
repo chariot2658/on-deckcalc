@@ -68,6 +68,42 @@
     return Math.max(0, sum);
   }
 
+  // A live-skill extension keeps the score bonus but does not extend the
+  // five-second Great converter. A and C spend the same COMBO budget before
+  // and after that window B. Total COMBO uses are independent of whether C
+  // or the uncovered part of B is processed first. Subtract the uses in A+B.
+  function tailGreats(a, b, c, p, h, l) {
+    if (!c || !p || !h) return 0;
+    if (!l) return extraGreats(a + b, c, p, h, 0);
+    const gained = extraGreats(a, c, p, h, 0) + extraGreats(a + c, b, p, h, l) - extraGreats(a, b, p, h, l);
+    return Math.min(c * p, Math.max(0, gained));
+  }
+
+  // The replay measures the extension as one AP gain across all positions.
+  // Split it by the estimated note density remaining in each COMBO range.
+  // Elsewhere use the score weight of the original five-second windows.
+  function extensionWindows(b, ranges, seconds, base, mean) {
+    const parts = [];
+    let outside = mean * seconds;
+    for (const { i, n, rate, slots } of ranges) {
+      const [start, end] = b.spans[i];
+      for (const [k, t] of b.events) {
+        const from = Math.max(start, t + 5000);
+        const ms = Math.min(end, t + 5000 + seconds * 1000) - from;
+        if (ms <= 0) continue;
+        const slot = slots.find((s) => s.k === k);
+        const before = slot?.before || 0, count = slot?.count || 0;
+        const tail = Math.round((n - before - count) * ms / (end - from));
+        if (!tail) continue;
+        outside -= (slot ? slot.w[base] : mean) * ms / 5000;
+        parts.push({ before, count, tail, same: slot?.same, weight: rate * tail / n });
+      }
+    }
+    const total = Math.max(0, outside) + parts.reduce((sum, s) => sum + s.weight, 0);
+    for (const s of parts) s.weight /= total;
+    return parts;
+  }
+
   // Only count a matching conditional row once. The same-band variant can
   // also catch Good, but it is not a second Great converter.
   function conversionRows(m, s, combo) {
@@ -309,7 +345,7 @@
   // An ordinary skill loses 20% on Great. A Perfect/Just-only skill loses its entire gain,
   // so subtract the remaining 80%. A conversion restores both the note and the active skill.
   function greatModel(m, accuracy, sw, windows, charts, snaps,
-    { termsOf, holds, battle, bt, members, increment, segmentMean, rampOf }) {
+    { termsOf, holds, battle, bt, members, increment, segmentMean, rampOf, extensionOf }) {
     if (!sw || !windows?.size || !(accuracy?.perfectRate < 1)) return null;
     const base = windowKind(sw.kinds);
     if (!base) return null;
@@ -337,8 +373,61 @@
       });
     }));
     const rampSnaps = ramps.flatMap((rows, j) => rows.length ? [j] : []);
+    const extensionSnaps = extensionOf ? snaps.flatMap((s, j) => s.supportSkills.some(([id, lv]) =>
+      m.supportSkillEffects.get(id + ":" + lv)?.some((e) => e._skillEffectType === 15000)) ? [j] : []) : [];
     const combo = rates.some(Boolean) ? snaps.map((s) => conversionRows(m, s, true)) : [];
     const special = combo.flatMap((rows, j) => rows.length ? [j] : []);
+    // The same pair adjustment is used in assignment, final scoring and replay.
+    // Only charge an extension loss if its AP gain was included in the search.
+    const extensions = new Map(), tails = new Map();
+    function extensionRates(ext, terms, cap) {
+      const key = ext.key + "|" + cap;
+      if (extensions.has(key)) return extensions.get(key);
+      const loss = new Float64Array(charts.length), upper = new Float64Array(charts.length);
+      const parts = [], unprotected = [];
+      charts.forEach(({ scoreId }, i) => {
+        const w = sw.byScore.get(scoreId);
+        if (!w || !p[i]) return;
+        let live = 0, perfect = 0;
+        for (const [q, f] of terms) {
+          live += f * w[q];
+          if (onlyPerfect.has(q)) perfect += f * w[q];
+        }
+        const ap = ext.measured ? ext.measured(scoreId) : live * ext.seconds / 5;
+        if (!(ap > 0)) return;
+        const restricted = live > 0 ? perfect / live : 0;
+        const scale = ap * p[i] / (1 - 0.2 * p[i]);
+        const recover = scale * (0.2 + 0.8 * restricted);
+        const justShare = just[i] && w[base.id] > 0 ? Math.min(1, 2.3 * bt.justRate *
+          just[i].reduce((sum, r) => sum + r.w[base.id], 0) / w[base.id]) : 0;
+        loss[i] = scale * 0.8 * restricted - recover * justShare;
+        if (!special.length || !ranges[i].length) return;
+        if (!tails.has(ext.seconds)) tails.set(ext.seconds, []);
+        const rows = tails.get(ext.seconds);
+        if (!rows[i]) rows[i] = extensionWindows(battle.byScore.get(scoreId), ranges[i], ext.seconds, base.id, w[base.id]);
+        parts[i] = rows[i];
+        unprotected[i] = 1 - justShare;
+        upper[i] = recover;
+      });
+      const cache = new Map();
+      const extra = (i, h) => {
+        if (!upper[i]) return 0;
+        if (!cache.has(h)) cache.set(h, []);
+        const byChart = cache.get(h);
+        if (byChart[i] == null) {
+          let share = 0;
+          for (const s of parts[i]) {
+            const caught = tailGreats(s.before, s.count, s.tail, p[i], h, s.same ? 0 : cap);
+            share += s.weight * caught / (s.tail * p[i]);
+          }
+          byChart[i] = upper[i] * Math.min(unprotected[i], share);
+        }
+        return byChart[i];
+      };
+      const result = { loss, upper, extra };
+      extensions.set(key, result);
+      return result;
+    }
     const dot = (terms, r) => {
       let sum = r.notes;
       for (const [q, f] of terms) sum += f * r.live[q];
@@ -348,11 +437,29 @@
     // member Gekisou gains. Use the measured gain in that COMBO range only.
     const sources = new Map();
     const source = (v) => {
-      if (!sources.has(v)) sources.set(v, {
-        terms: termsOf(m, v, sw.kinds),
-        gk: charts.map((c, i) => (just[i] || (special.length && rates[i])) && increment(v, c.scoreId)),
+      if (sources.has(v)) return sources.get(v);
+      const terms = termsOf(m, v, sw.kinds);
+      const caps = effects.map((rows) => {
+        const e = v.liveSkillId && rows.find((r) => holds(m, v, r));
+        return e ? e._effectLimitCount || Infinity : 0;
       });
-      return sources.get(v);
+      const paired = [];
+      if (v.liveSkillId) {
+        for (const j of rampSnaps) paired[j] = ramps[j].find((z) => holds(m, v, z.e))?.shape;
+        for (const j of extensionSnaps) {
+          const ext = extensionOf(v, snaps[j]);
+          if (ext) paired[j] = extensionRates(ext, terms, caps[j]);
+        }
+      }
+      const maxExtra = new Float64Array(charts.length);
+      if (special.length) for (const shape of new Set(paired)) {
+        if (shape) shape.upper.forEach((x, i) => { maxExtra[i] = Math.max(maxExtra[i], x); });
+      }
+      const result = { terms, caps, paired, maxExtra,
+        gk: charts.map((c, i) => (just[i] || (special.length && rates[i])) && increment(v, c.scoreId)),
+      };
+      sources.set(v, result);
+      return result;
     };
     const contribution = (v, r, i) => {
       const x = v.gk[i];
@@ -370,9 +477,8 @@
         ceilings.set(h, Float64Array.from(rates, (rate, i) => {
           if (!rate) return 0;
           const r = rate(h, 0);
-          const top = all.map((v) => Math.max(0, contribution(v, r, i))).sort((a, b) => b - a);
-          const rampMax = rampSnaps.reduce((x, j) => x + Math.max(...ramps[j].map((z) => z.shape.upper[i])), 0);
-          return r.total + top.slice(0, 5).reduce((a, b) => a + b, 0) + rampMax;
+          const top = all.map((v) => Math.max(0, contribution(v, r, i)) + v.maxExtra[i]).sort((a, b) => b - a);
+          return r.total + top.slice(0, 5).reduce((a, b) => a + b, 0);
         }));
       }
       return ceilings.get(h);
@@ -416,10 +522,7 @@
         bySkill.set(key, { loss, recover, terms, exposed });
       }
       const { loss, recover, terms, exposed } = bySkill.get(key);
-      const caps = effects.map((rows) => {
-        const e = v.liveSkillId && rows.find((r) => holds(m, v, r));
-        return e ? e._effectLimitCount || Infinity : 0;
-      });
+      const { caps, paired, gk } = source(v);
       const budgets = combo.map((rows) => v.gekisouSkillId && rows.find((r) => holds(m, v, r))?._effectLimitCount || 0);
       const gains = caps.map((cap, j) => {
         const h = budgets[j] || 0;
@@ -431,9 +534,7 @@
           x * recover[i] + (rates[i] ? dot(terms, rates[i](0, cap, x)) : 0) + (h ? ceiling(h)[i] : 0)));
         return byLimit.get(id);
       });
-      const ramp = [];
-      for (const j of rampSnaps) if (v.liveSkillId) ramp[j] = ramps[j].find((z) => holds(m, v, z.e))?.shape;
-      const out = { loss, gains, caps, budgets, terms, gk: source(v).gk, exposed, ramp };
+      const out = { loss, gains, caps, budgets, terms, gk, exposed, paired };
       byCard.set(v, out);
       return out;
     };
@@ -449,7 +550,7 @@
       for (let k = 0; k < order.length; k++) {
         const v = of(order[k]);
         x += contribution(v, rates[i](h, v.caps[js[k]] || 0), i);
-        if (v.ramp[js[k]]) x += v.ramp[js[k]].extra(i, h);
+        if (v.paired[js[k]]) x += v.paired[js[k]].extra(i, h);
       }
       return x;
     };
@@ -488,7 +589,7 @@
             for (let j = 0; j < snaps.length; j++) {
               const l = v.caps[j];
               if (l) delta[s][j] += w * (dot(v.terms, rate(h, l)) - all[s]);
-              if (v.ramp[j]) delta[s][j] += w * v.ramp[j].extra(i, h);
+              if (v.paired[j]) delta[s][j] += w * v.paired[j].extra(i, h);
               if (selected[j]) delta[s][j] += w * (share - ceiling(selected[j])[i]);
             }
           });
@@ -542,7 +643,7 @@
     };
     return {
       hasPairs: effects.some((rows) => rows.length) || special.length > 0,
-      rampLoss: rampSnaps.length ? (v, j) => of(v).ramp[j]?.loss : null,
+      pairLoss: rampSnaps.length || extensionSnaps.length ? (v, j) => of(v).paired[j]?.loss : null,
       loss, fewer, gain: (v, j) => of(v).gains[j],
       combo: special.length ? { special, adjustment, branches, active: (i) => !!rates[i] } : null,
     };
@@ -651,5 +752,5 @@
     return (q.length - a) / q.length;
   }
 
-  return { comboBreakFactors, playShares, accuracyFactor, shareQuantiles, quantilesOf, survive, windowKind, greatModel, greatChance, convertedFraction, extraGreats, rampSteps };
+  return { comboBreakFactors, playShares, accuracyFactor, shareQuantiles, quantilesOf, survive, windowKind, greatModel, greatChance, convertedFraction, extraGreats, tailGreats, rampSteps };
 });

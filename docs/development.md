@@ -10,7 +10,8 @@
 | 公式、卡池、譜面、回放與網頁載入 | `node test/run.js --data` | 主資料、歌曲和完整回放 |
 | 上述兩組 | `node test/run.js` | 同上 |
 | 一併驗證全譜面轉判、兩種 COMBO 快照和多核心重算 | `node test/run.js --extended` | 同上 |
-| 查看實際會跑的項目 | `node test/run.js --extended --list` | 無需遊戲資料 |
+| 查看 Node 測試項目 | `node test/run.js --extended --list` | 無需遊戲資料 |
+| 缺譜、補齊與回放資料篩選 | `python -I test/build-music-data.test.py` | Python 3 標準函式庫，CI 離線階段另跑 |
 
 [README 的安裝步驟](../README.md#開發)列出下載方式。主資料放在 `../moenotes-masterdata/`，四區技能覆蓋會讀取台港澳、日、英、韓四區。歌曲資料是 `../data/music-data.json`，相符的 `../data/gekisou-levels.json` 可免去部分重新量測。回放放在 `../data/replay/`。更新歌曲資料後重跑 `node test/fetch-replay.js`，下載對應版本並補齊音符。完整測試與 Edge 測試站都會執行 [verify-data.js](../test/verify-data.js)，核對 manifest、引擎 JavaScript、WASM 與整份回放資料的 SHA-256，並確認譜面數和 ID。含音符的檔案使用 `chartSource.deckSha256` 核對。
 

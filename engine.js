@@ -970,9 +970,17 @@
       // Charge lost ramp steps (and restore them on conversion) only when
       // the corresponding all-Perfect snap skill is included in this search.
       rampOf: snapSkill || roughSnaps ? snapRampOf : null,
+      // The current extension snaps also heal or convert Greats, neither of
+      // which changes the measured AP gain. Only the live skill is extended.
+      extensionOf: snapSkill || roughSnaps ? (v, s) => {
+        const seconds = snapExtension(m, v, s);
+        if (!seconds) return null;
+        const key = measured ? snapSkillKey(m, v, s) : v.liveSkillId + ":" + v.liveSkillLevel + "|" + seconds;
+        return { seconds, key, measured: measured && ((sid) => measured.byScore.get(sid)?.get(key)) };
+      } : null,
       increment: (v, sid) => memberGekisouInc(m, battle, bt, v, sid, input.gekisouLevels),
     });
-    const rampLoss = great?.rampLoss;
+    const pairLoss = great?.pairLoss;
     const conversions = great?.combo;
     const slack = (x) => x - Math.abs(x) * 1e-9;
     const fewerGreats = (order, pick, ci, prof) => {
@@ -1000,7 +1008,7 @@
       if (!js.some((j) => conversions.special.includes(j))) return;
       for (let k = 0; k < idx.length; k++) out[k] += conversions.adjustment(order, js, idx[k]);
     };
-    const pairX = !!snapSkill || gkSup || roughSnaps || !!great?.hasPairs || !!rampLoss;
+    const pairX = !!snapSkill || gkSup || roughSnaps || !!great?.hasPairs || !!pairLoss;
 
     // Charts grouped by the song features that change deck power; with pair rates in the score objective, which
     // depend on the chart, one chart per group.
@@ -1563,7 +1571,7 @@
     // Different members/profiles often resolve to the same two immutable source arrays. Share their sum as well,
     // instead of retaining another whole-chart array for every view/profile/snap combination.
     const combinedPairs = new Map(); // support array -> rough-skill array -> combined rates
-    const rampOffsets = new Map();
+    const lossOffsets = new Map();
     const combine = (a, b) => {
       if (!a || !b) return a || b;
       if (!combinedPairs.has(a)) combinedPairs.set(a, new Map());
@@ -1585,10 +1593,10 @@
       if (row[j] === undefined) {
         const a = gkSup ? supOf(v, j, g, prof) : null;
         let b = roughOf(v, j);
-        const loss = rampLoss && rampLoss(v, j);
+        const loss = pairLoss && pairLoss(v, j);
         if (loss) {
-          if (!rampOffsets.has(loss)) rampOffsets.set(loss, loss.map((x) => -x));
-          b = combine(b, rampOffsets.get(loss));
+          if (!lossOffsets.has(loss)) lossOffsets.set(loss, loss.map((x) => -x));
+          b = combine(b, lossOffsets.get(loss));
         }
         row[j] = combine(a, great ? combine(b, great.gain(v, j)) : b);
       }
@@ -1609,7 +1617,7 @@
       }
       return snapX.get(v);
     };
-    const supportOf = (v, j, g, prof = null) => (pairPts || great?.hasPairs || rampLoss ? pairOf(v, j, g, prof) : gkSup ? supOf(v, j, g, prof) : null);
+    const supportOf = (v, j, g, prof = null) => (pairPts || great?.hasPairs || pairLoss ? pairOf(v, j, g, prof) : gkSup ? supOf(v, j, g, prof) : null);
     // Score searches revisit a member/profile on many single-chart groups. The support arrays already cover every
     // chart: retain their references once, rather than repeating the nested support-cache lookups for every chart.
     // Do not cache all combined chart/snap rows here; those stay local to each group to bound memory use.
@@ -2513,9 +2521,9 @@
       }
       if (great && deck.accuracy > 0) {
         const ci = chartIdx.get(best.chart);
-        const slower = rampLoss ? deckSupport(order, snapObjs, best.chart, rampLoss) : 0;
-        const lost = slower + order.reduce((a, v) => a + great.loss(v, ci, prof ? jw.btOf(prof) : bt), 0);
-        if (roughSnaps && slower) deck.snapScore -= Math.round(best.power * slower * deck.accuracy);
+        const snapLoss = pairLoss ? deckSupport(order, snapObjs, best.chart, pairLoss) : 0;
+        const lost = snapLoss + order.reduce((a, v) => a + great.loss(v, ci, prof ? jw.btOf(prof) : bt), 0);
+        if (roughSnaps && snapLoss) deck.snapScore -= Math.round(best.power * snapLoss * deck.accuracy);
         const recovered = great.hasPairs ? deckSupport(order, snapObjs, best.chart, great.gain, prof) : 0;
         // Search already includes the adjustment in the rate. Replay samples are all
         // Perfect and shared across accuracies, so carry the relative change to settlement.
@@ -4001,7 +4009,7 @@
       }
     }
     // With one chart per group a song can appear once per difficulty: keep its best.
-    if (snapSkill || (scoreMode && (great?.hasPairs || rampLoss)) || songTopK > 1) {
+    if (snapSkill || (scoreMode && (great?.hasPairs || pairLoss)) || songTopK > 1) {
       const seenSong = new Set();
       for (let i = 0; i < songs.length; i++) {
         if (seenSong.has(songs[i].chart.musicId)) songs.splice(i--, 1);

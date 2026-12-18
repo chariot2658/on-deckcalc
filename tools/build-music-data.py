@@ -45,13 +45,7 @@ ap.add_argument("--masterdata", required=True, type=pathlib.Path, help="a moenot
 ap.add_argument("--nnnotes", required=True, help="nnnotes' src directory")
 ap.add_argument("--model", type=pathlib.Path, default=pathlib.Path(__file__).with_name("deck-model.json"), help="the deck model's identity")
 ap.add_argument("--jobs", type=int, default=4)
-args = ap.parse_args()
 
-sys.path.insert(0, args.nnnotes)
-from nnnotes import deckdata, musicdata  # noqa: E402
-
-MODEL = json.loads(args.model.read_text(encoding="utf-8"))
-ORIGINAL = args.charts / "intl" / "original"
 # Tables the exporter reads and moenotes-masterdata leaves out (the published deck data has them with no rows).
 EMPTY_TABLES = ("MasterArenaMusic",)
 
@@ -86,41 +80,53 @@ def fetch(name):
         raise KeyError(name) from None
 
 
+def available_music(tables, difficulties, original):
+    """Keep complete songs and exactly their scores. The replay exporter reads every score row."""
+    scores = {r["_id"]: r for r in tables["MasterLiveMusicScore"]}
+    ready, score_ids, waiting = [], set(), []
+    for song in tables["MasterLiveMusic"]:
+        ids = [song[f"_{d}ID"] for d in difficulties if song.get(f"_{d}ID")]
+        if not ids:
+            sys.exit(f"build-music-data: MasterLiveMusic {song['_id']} has no scores")
+        rows = [scores[sid] for sid in ids]
+        if not all((original / f"{r['_musicScoreTextFileName']}.bytes").is_file() for r in rows):
+            waiting.append(song["_id"])
+            continue
+        ready.append((song, rows))
+        score_ids.update(ids)
+    if not ready:
+        sys.exit("build-music-data: no complete songs, refusing to publish empty data")
+    selected = {
+        "MasterLiveMusic": [song for song, _ in ready],
+        "MasterLiveMusicScore": [r for r in tables["MasterLiveMusicScore"] if r["_id"] in score_ids],
+    }
+    files = {name + ".json": json.dumps({"_allData": rows}, ensure_ascii=False).encode("utf-8")
+             for name, rows in selected.items()}
+    return ready, files, waiting
+
+
 def main():
     src = deckdata.decoded_master(args.masterdata)
     blank = hashlib.sha256(b"").hexdigest()
     hashes = dict(src.hashes, **{f"{t}.bin": blank for t in EMPTY_TABLES if f"{t}.bin" not in src.hashes})
 
-    # The song tables without the songs haneoka.org does not have yet.
+    # Filter both tables together before computing lengths or exporting the replay.
     tables, _ = deckdata.read_master(dataclasses.replace(src, hashes=hashes, read=lambda names: {n: read_one(src, n) for n in names}),
                                      None, ("MasterLiveMusic", "MasterLiveMusicScore", "MasterSound", "MasterSoundCueSheet"))
-    scores = {r["_id"]: r for r in tables["MasterLiveMusicScore"]}
+    ready, files, waiting = available_music(tables, musicdata.DIFFICULTIES, ORIGINAL)
+    if waiting:
+        print("no charts yet:", ", ".join(map(str, waiting)))
     sounds = {r["_id"]: r for r in tables["MasterSound"]}
     sheets = {r["_id"]: r for r in tables["MasterSoundCueSheet"]}
-    ready, waiting, length = set(), [], {}
-    for m in tables["MasterLiveMusic"]:
-        rows = [scores[m[f"_{d}ID"]] for d in musicdata.DIFFICULTIES if m.get(f"_{d}ID")]
-        if not all((ORIGINAL / f"{r['_musicScoreTextFileName']}.bytes").is_file() for r in rows):
-            waiting.append(m["_id"])
-            continue
-        ready.add(m["_id"])
+    length = {}
+    for m, rows in ready:
         last = max(musicdata.chart_facts(r, deckdata.chart_key(r["_musicScoreTextFileName"]), fetch(r["_musicScoreTextFileName"]))["lastNoteMs"] for r in rows)
         snd = sounds[m["_musicSoundID"]]
         key = (sheets[snd["_soundCueSheetID"]]["_cueSheetName"], snd["_cueName"])
         length[key] = max(length.get(key, 0), last + 1000)
-    if waiting:
-        print("no charts yet:", ", ".join(map(str, waiting)))
 
     def read(names):
-        out = {}
-        for n in names:
-            raw = read_one(src, n)
-            if n == "MasterLiveMusic.json":
-                doc = json.loads(raw)
-                doc["_allData"] = [r for r in doc["_allData"] if r["_id"] in ready]
-                raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
-            out[n] = raw
-        return out
+        return {n: files[n] if n in files else read_one(src, n) for n in names}
 
     def bgm(sheet, cue):
         ms = length[(sheet, cue)]
@@ -207,7 +213,14 @@ def read_one(src, name):
     return src.read([name])[name]
 
 
-try:
-    main()
-except (deckdata.DeckDataError, musicdata.MusicDataError) as e:
-    sys.exit(f"build-music-data: {e}")
+if __name__ == "__main__":
+    args = ap.parse_args()
+    sys.path.insert(0, args.nnnotes)
+    from nnnotes import deckdata, musicdata
+
+    MODEL = json.loads(args.model.read_text(encoding="utf-8"))
+    ORIGINAL = args.charts / "intl" / "original"
+    try:
+        main()
+    except (deckdata.DeckDataError, musicdata.MusicDataError) as e:
+        sys.exit(f"build-music-data: {e}")

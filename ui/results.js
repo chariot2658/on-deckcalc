@@ -267,7 +267,11 @@ function createResultView(deps) {
     if (!el) return;
     if (out.saved && !out.error) return renderSaved(out);
     if (out.error === "no-charts") {
-      el.innerHTML = `<div class="panel warn">沒有符合條件的譜面（或譜面缺少計分資料）。請放寬等級或難度。</div>`;
+      const gap = chartGap(out);
+      const filters = "沒有符合條件的譜面，請放寬等級或難度。";
+      const message = !state.perPower.size ? "尚未載入歌曲計分資料，請按「更新資料」重試。"
+        : [gap?.text, !gap?.all && filters].filter(Boolean).join("<br>");
+      el.innerHTML = `<div class="panel warn">${message}</div>`;
       return;
     }
     if (out.error === "not-enough-characters") {
@@ -381,6 +385,23 @@ function createResultView(deps) {
     "gekisouSupport:unmeasured": () => "快照的激奏技能 music-data 還沒量，算 0",
     "gekisouSupport:unknown": () => "快照的 JUST 判定範圍 UP 是新的形式，沒算",
   };
+  // A new event song can appear in masterdata before its charts are measured.
+  // Only report missing songs that were actually requested.
+  function chartGap(out) {
+    const m = state.master;
+    const { mode, musicIds } = out.input;
+    const ids = musicIds || Engine.eventSpecialSongs(m, m.events.get(out.eventId), mode)?.map((r) => r.musicId);
+    if (!ids?.length) return null;
+    const missing = ids.filter((id) => {
+      const mu = m.musics.get(id);
+      return !mu || !["_easyID", "_normalID", "_hardID", "_expertID"].some((key) => state.perPower.has(mu[key]));
+    });
+    if (!missing.length) return null;
+    const kind = mode === "try" ? "試煉曲" : mode === "challenge" ? "挑戰曲" : "歌曲";
+    const titles = missing.map((id) => `「${esc(musicTitle(id))}」`).join("、");
+    return { all: missing.length === ids.length, text: `${kind}${titles}還沒有計分資料，這次未列入計算。請稍後按「更新資料」再試。` };
+  }
+
   function gapNote(out) {
     const m = state.master;
     const score = out.input.objective === "score";
@@ -403,18 +424,8 @@ function createResultView(deps) {
     scan("snap", out.input.snaps.map((v) => v.id));
     const notes = [];
     if (items.length) notes.push(`<span class="warn">有卡片的技能沒計入計算，用到這些卡的隊伍預估可能偏低：${items.join("；")}。</span>`);
-    // A new event's new song can be a challenge or try song before music-data has its charts: the search skips it.
-    const special = Engine.eventSpecialSongs(m, m.events.get(out.eventId), out.input.mode);
-    const missing = special
-      ? special.map((r) => r.musicId).filter((id) => {
-        const mu = m.musics.get(id);
-        return !mu || !["_easyID", "_normalID", "_hardID", "_expertID"].some((k) => state.perPower.has(mu[k]));
-      })
-      : [];
-    if (missing.length) {
-      const kind = out.input.mode === "try" ? "試煉曲" : "挑戰曲";
-      notes.push(`<span class="warn">${kind}${missing.map((id) => `「${esc(musicTitle(id))}」`).join("、")}還沒有譜面資料（通常在 masterdata 更新後幾小時內補上），這次沒列入計算。補上後按「更新資料」重新計算。</span>`);
-    }
+    const gap = chartGap(out);
+    if (gap) notes.push(`<span class="warn">${gap.text}</span>`);
     return notes.join("<br>");
   }
 

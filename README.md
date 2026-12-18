@@ -111,6 +111,8 @@
 
 `music-data.json` 原本由 nnnotes 發布（storage.bdon.moe），但它的建置從 2026-11-02 起一直失敗，所以改成自己建：GitHub Actions（`.github/workflows/pages.yml`）每小時看台服 masterdata 和 haneoka.org 的譜面有沒有更新，有就用 nnnotes 自己的匯出程式和 ournotes-deck 重新量一次（`tools/build-music-data.py`），和網站一起部署。和 nnnotes 最後發布的 372 張譜面比對，量出來的分數資料完全相同。
 
+新曲的譜面有時比主資料晚到。若某首歌還缺任何一個難度，建置會列出曲目 ID，暫時從計分和回放一起排除該曲，其他歌曲和新卡技能仍能更新。譜面補齊後會自動重建。若沒有任何完整歌曲，建置就會停止，保留前次部署。
+
 網站上不放音符：部署的資料只有統計數字和整場模擬要用的數值表（`tools/publish-music-data.js` 拿掉音符、歌名、作詞作曲和技能文字）。音符由瀏覽器第一次模擬時從 haneoka.org 下載譜面檔並換算，多花幾秒，之後讀快取（譜面原本放在 haneoka-gakuen/ournotes-charts，2026-11-10 下架；haneoka.org 上是同樣的檔案）。換算的 `charts.js` 是 nnnotes 轉換程式的移植，部署前會逐張和 Python 版比對，有一張不同就不部署；瀏覽器組回來後也會核對整份資料的 SHA-256；舊譜面剛被改過、網站還沒重建時會對不上，要等重建完再按「更新資料」。
 
 本機也能自己建：`python -I deckcalc/tools/build-local.py`（需要工作區的 nnnotes 和 moenotes-masterdata clone，以及 git、cargo、node 和 Python 的 numpy、pycryptodome；約 12 分鐘）。結果和部署的一樣不含音符，放在 `music-data/`（git 不追蹤）和測試用的 `../data`，本機網站會優先用它，按「更新資料」生效。
@@ -142,7 +144,8 @@ ournotes-deck 對每張譜面有一項自我檢查，卡住 nnnotes 的就是它
   - 先從非 Perfect 判定扣掉斷 combo 的次數，剩下的視為 Great。若填入的斷 combo 次數較多，保留所有斷點，額外 Great 數按 0 計算。
   - 一般音符的 Great 得分為 Perfect 的 80%。限定 Perfect／JUST 的演出技能在 Great 上沒有該筆加分。轉成 Perfect 時可補回兩部分的損失。
   - 依譜面五個出場位置的分數權重估算技能生效 5 秒內的音符數，假設 Great 分散出現，再按快照階級的次數上限算期望收益。結果的「快照技能」已包含其中列出的轉判加分。
-  - 激奏 COMBO 區間會合計快照 26、66、89 的可用次數，每段重新計算。一般與激奏轉判同時生效時，同一顆 Great 只補一次分數。例如同一段內一般技能能轉 6 次、激奏技能能轉 7 次，兩者合用可能仍只轉 7 次。
+  - 激奏 COMBO 區間會合計快照 26、66、89、94 的可用次數，每段重新計算。一般與激奏轉判同時生效時，同一顆 Great 只補一次分數。例如同一段內一般技能能轉 6 次、激奏技能能轉 7 次，兩者合用可能仍只轉 7 次。
+  - 演出技能延長時，限定 Perfect／JUST 的加分也會延長。一般快照的轉判仍只持續 5 秒，之後的 Great 只能用該段剩下的激奏 COMBO 轉判次數補回。延長期間的音符分布依譜面估算。
   - 快照 76、89 的累積加分會看生效期間已打出的 Perfect 和 JUST。Great 會讓加分變慢，轉回 Perfect 就能提早累積。估算會同時計入轉判補回的分數和它對後續音符的影響。
   - 多人 Live 先依 JUST 率估算已打成 JUST 的分數，這部分不扣 Great 的分差，轉判能補回的分數也會跟著減少。JUST 率請填可打出 JUST 的音符中，實際打成 JUST 的比例。
   - 轉判加分是期望值。Good 比例、Great 集中在難段、技能延長和 JUST 判定範圍的時間分布仍會影響誤差。詳見 [累積加分與 JUST 回放對照](docs/validation-history.md#2026-12-13-累積加分與-just-準度)。
