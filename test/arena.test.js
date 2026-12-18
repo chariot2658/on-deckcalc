@@ -238,6 +238,36 @@ async function checkDifficultyWorker(sessionOf) {
   }
   const sids = [...top.values()].slice(0, 3).map((c) => c.scoreId);
   const spec = S.battleSpec(m, battle, missions, { percents: E.rankBonusPercents(m, missions), probes, seeds: [0] });
+  // These charts have two complete skill windows in reverse order in one
+  // span. Measure them on an all-COMBO stage, including the snap ramps.
+  // Skill position still indexes the weights, but time consumes the charges.
+  for (const musicId of [100077, 100116, 100118]) {
+    for (const [diff, difficulty] of ["easy", "normal", "hard", "expert"].entries()) {
+      const sid = 100 * musicId + diff;
+      const chart = S.measureBattleChart(session, sid, spec);
+      const stage = { ...battle, byScore: new Map([[sid, chart]]) };
+      const multi = { players: 5, pickSong: true, gekisouRank: 3, justRate: 0.5 };
+      const query = {
+        master: m, mode: "normal", objective: "score", topK: 1, battle: stage, multi, skillWeights, perPowerByScore: perPower,
+        musicIds: [musicId], difficulties: [difficulty], maxLevel: 40, now: new Date("2026-12-13T04:00:00Z"),
+        members: [32, 59, 60, 11, 39].map((id) => ({ id, level: 1 })),
+        snaps: [26, 76, 89, 25, 31].map((id) => ({ id, rank: 5, level: 1 })),
+        accuracy: { perfectRate: 0.7 },
+      };
+      const rates = E.battleRates(stage, E.gekisouRanks(multi), multi.justRate);
+      const play = S.gekisouPlay(rates, chart.percents, m.justTypes, [0]);
+      const snapRates = S.snapSkillRates(session, m, sid, E.scoreScope(query).pairs, play);
+      const search = (events) => E.plainDeck(E.search({
+        ...query, snapSkill: { byScore: new Map([[sid, snapRates]]) },
+        battle: { ...stage, byScore: new Map([[sid, { ...chart, events }]]) },
+      }).results[0]);
+      const sorted = [...chart.events].sort((a, b) => a[1] - b[1]);
+      const reference = search(sorted);
+      assert.ok(reference.greatScore > 0);
+      assert.deepEqual(search(chart.events), reference, "skill windows on " + sid);
+      assert.deepEqual(search(Object.freeze(sorted.reverse())), reference, "reversed windows on " + sid);
+    }
+  }
   const ab = { ...battle, byScore: new Map(sids.map((sid) => [sid, S.measureBattleChart(session, sid, spec)])) };
   const input = E.arenaInput({ ...base, snaps: [], battle: ab, musicIds: sids.map((sid) => top.get([...top.keys()].find((k) => top.get(k).scoreId === sid)).musicId) });
   // As the worker does: the members' Gekisou skills below their top level, scaled by simulated factors on these charts.

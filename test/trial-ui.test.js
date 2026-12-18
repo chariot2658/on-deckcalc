@@ -1,7 +1,5 @@
 // Exercise the trial tab and its navigation handlers without downloading browser data.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const vm = require("node:vm");
 
 const selectors = ["#tab-calc", "#tab-trial", "#jump-back", "#profile", "#reload", "#trialOwned",
@@ -61,11 +59,11 @@ const Engine = {
   },
 };
 const Data = { REGIONS: { "hk-tw-mo": { label: "台港澳" } }, safeGet: () => null, safeSet() {} };
-const context = vm.createContext({ document, Engine, Data, window: { scrollTo() {} } });
-const source = fs.readFileSync(path.join(__dirname, "..", "app.js"), "utf8");
+const context = vm.createContext({ document, Engine, Data, window: { scrollTo() {} }, structuredClone, console });
+const source = require("./scripts.js").appSource();
 const startup = /loadAll\(false\);\s*\}\)\(\);\s*$/;
 assert.match(source, startup, "replace only the final startup call");
-vm.runInContext(source.replace(startup, "Object.assign(globalThis, { state, jumpBack });\n})();"), context, { filename: "app.js" });
+vm.runInContext(source.replace(startup, "Object.assign(globalThis, { state, jumpBack, calculate, calculationKey, saveSettings, startWorker, workerCall, runSearch, runSaved, simulateDecks, loadAll });\n})();"), context, { filename: "app.js" });
 
 const { state, jumpBack } = context;
 state.master = { t: { MasterBand: [] }, events: new Map([[8, event]]), musics: new Map() };
@@ -138,3 +136,161 @@ assert.match(html(), /<b>139<\/b> <span class="muted">✗<\/span>/);
 assert.match(html(), /<b>250<\/b> <span class="muted small">Lv8<\/span>/, "a goal without a target shows its level");
 
 console.log("trial tab refresh and mission threshold: ok");
+
+async function checkCalculation() {
+  const status = {}, results = { innerHTML: "" };
+  elements.set("#result-status", status);
+  elements.set("#results", results);
+  elements.set("#run", {});
+  state.lastResults = { key: context.calculationKey() };
+  state.settings.songSort = "minute";
+  context.saveSettings();
+  assert.equal(status.hidden, true);
+  assert.equal(state.settings.searchMode, "standard");
+  state.settings.searchMode = "precise";
+  context.saveSettings();
+  assert.equal(status.hidden, false);
+  state.settings.searchMode = "standard";
+  context.saveSettings();
+  assert.equal(status.hidden, true);
+  state.settings.boosts++;
+  context.saveSettings();
+  assert.equal(status.hidden, false);
+  state.settings.boosts--;
+  const member = state.roster.members[1];
+  member.level++;
+  context.saveSettings();
+  assert.equal(status.hidden, false);
+  member.level--;
+  Object.assign(member, { rank: 1, awake: 1, skillLevel: 1, guess: true });
+  context.saveSettings();
+  assert.equal(status.hidden, true, "equivalent defaults and screenshot review flags cannot change a deck");
+  member.skillLevel = 2;
+  context.saveSettings();
+  assert.equal(status.hidden, false);
+  delete member.skillLevel;
+  context.saveSettings();
+  assert.equal(status.hidden, true);
+
+  state.lastResults = null;
+  state.settings.mode = "normal";
+  let posted;
+  context.Worker = class {
+    postMessage(data) { posted = data; }
+    terminate() {}
+  };
+  state.perPower = state.lengths = new Map();
+  context.startWorker({}, "_traditionalChinese");
+  state.worker.onmessage({ data: { type: "ready" } });
+  const running = context.calculate();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(posted.type, "search");
+  assert.equal(posted.input.searchMode, "standard");
+  const progress = { data: { id: posted.id, type: "progress", stage: "orders", done: 2, total: 4 } };
+  elements.set("#run", { disabled: true });
+  state.worker.onmessage(progress);
+  assert.match(elements.get("#run").textContent, /50%/, "progress follows a redrawn button");
+  state.settings.maxLevel++;
+  elements.set("#run", { textContent: "計算最佳配隊" });
+  state.worker.onmessage(progress);
+  assert.equal(elements.get("#run").textContent, "計算最佳配隊");
+  state.worker.onmessage({ data: { id: posted.id, type: "result", results: [] } });
+  await running;
+  assert.equal(state.lastResults, null, "discard a late result when inputs change");
+  assert.match(results.innerHTML, /請重新計算/);
+  const oldSearch = context.calculate();
+  await new Promise((resolve) => setImmediate(resolve));
+  Engine.arenaRule = () => null;
+  state.settings.mode = "arena";
+  await context.calculate();
+  state.settings.mode = "normal";
+  state.worker.onmessage({ data: { id: posted.id, type: "result", results: [] } });
+  await oldSearch;
+  assert.match(results.innerHTML, /不在賽季/, "an obsolete result cannot erase the missing-rule warning");
+  assert.equal(state.lastResults, null);
+  state.replay = {};
+  const requests = [];
+  state.worker.postMessage = (request) => requests.push(request);
+  const preview = (power) => ({ chart: { scoreId: 1 }, displayPower: power, members: [], snaps: [] });
+  const first = context.simulateDecks([preview(1), preview(1)]);
+  const second = context.simulateDecks([preview(1), preview(2)]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(requests.map((r) => Array.from(r.decks, (d) => d.power)), [[1], [2]]);
+  const respond = (i, out) => state.worker.onmessage({ data: { id: requests[i].id, type: "sim", out } });
+  respond(1, [null]);
+  respond(0, [{ mean: 100 }]);
+  assert.deepEqual(Array.from(await first, (s) => s.mean), [100, 100]);
+  assert.deepEqual(Array.from(await second, (s) => s?.mean), [100, undefined]);
+  const retry = context.simulateDecks([preview(2)]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests.length, 3, "empty results must not be cached");
+  state.worker.onmessage({ data: { id: requests[2].id, type: "error", message: "failed preview" } });
+  await assert.rejects(retry, /failed preview/);
+  const batch = context.simulateDecks(Array.from({ length: 300 }, (_, i) => preview(i + 2)));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests[3].decks.length, 300, "failed requests must be retried");
+  respond(3, requests[3].decks.map((d) => ({ mean: d.power })));
+  assert.deepEqual(Array.from(await batch, (s) => s.mean), Array.from({ length: 300 }, (_, i) => i + 2));
+  assert.equal(state.simCache.size, 256);
+  const pending = context.workerCall({ type: "search" });
+  state.worker.onerror({ message: "worker stopped" });
+  await assert.rejects(pending, /worker stopped/);
+  assert.equal(state.worker, null);
+  await assert.rejects(context.workerCall({ type: "trialReplay" }), /背景計算無法使用/);
+
+  // A ready message can arrive just before the profile is replaced.
+  context.startWorker({}, "_traditionalChinese");
+  const waitingSearch = assert.rejects(context.runSearch({}, 1), /背景計算已重新啟動/);
+  const waitingSaved = assert.rejects(context.runSaved({}, 1), /背景計算已重新啟動/);
+  state.worker.onmessage({ data: { type: "ready" } });
+  context.startWorker({}, "_traditionalChinese");
+  await Promise.all([waitingSearch, waitingSaved]);
+  assert.equal(posted.type, "init", "the next worker must not see either stale request");
+  // Starting a profile load must detach the previous roster immediately.
+  // If the network then fails, only retry or profile selection is available.
+  for (const id of ["#loading", "#loading-text", "#data-status", ".tabs", "#profileRegion", "#tab-members", "#tab-settings"]) {
+    elements.set(id, { id: id.slice(1), classList: { add() {}, remove() {}, toggle() {} } });
+  }
+  const panes = ["#tab-calc", "#tab-members", "#tab-settings"].map(s => elements.get(s));
+  for (const pane of panes) {
+    pane.innerHTML = "old controls";
+    pane.replaceChildren = () => { pane.innerHTML = ""; };
+  }
+  document.querySelectorAll = s => s === ".tab" ? panes : s === ".tabs button" ? buttons : [];
+  const failures = [];
+  const errors = [];
+  context.console = { ...console, error: e => errors.push(e.message) };
+  Data.loadMaster = () => new Promise((resolve, reject) => failures.push(reject));
+  Data.loadMusicData = async () => null;
+  context.startWorker({}, "_traditionalChinese");
+  const oldWorker = state.worker;
+  let stopped = false;
+  oldWorker.terminate = () => { stopped = true; };
+  const waiting = assert.rejects(state.workerReady, /背景計算已重新啟動/);
+  const task = assert.rejects(context.workerCall({ type: "search" }), /背景計算已重新啟動/);
+  state.filters.m.q = "old";
+  state.trial.scoreId = 10003803;
+  state.trial.mixTargets.just = 11;
+  const older = context.loadAll(false);
+  assert.equal(state.trial.scoreId, 0);
+  assert.equal(state.trial.mixTargets.just, 0);
+  assert.equal(state.filters.m.q, "");
+  assert.ok(stopped && elements.get(".tabs").hidden);
+  assert.equal(state.master, null);
+  assert.equal(state.roster, null);
+  assert.equal(state.simCache.size, 0);
+  assert.ok(panes.every(p => !p.innerHTML));
+  await Promise.all([waiting, task]);
+  const latest = context.loadAll(false);
+  failures[1](new Error("test 503"));
+  await latest;
+  assert.match(panes[0].innerHTML, /資料載入失敗.*test 503/s);
+  assert.equal(typeof elements.get("#profileRegion").onchange, "function");
+  assert.ok(!panes[1].innerHTML && !panes[2].innerHTML);
+  failures[0](new Error("obsolete"));
+  await older;
+  assert.deepEqual(errors, ["test 503"]);
+  assert.doesNotMatch(panes[0].innerHTML, /obsolete/);
+  console.log("stale results, late replies, profile loads and worker failures OK");
+}
+checkCalculation().catch((err) => { console.error(err); process.exitCode = 1; });

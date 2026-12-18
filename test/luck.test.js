@@ -72,7 +72,7 @@ function searchAgainstBruteForce() {
   }
   // Workers rebuild master indexes from cloned raw tables; the browser UMD path must agree.
   const browser = vm.createContext({ self: {} });
-  vm.runInContext(fs.readFileSync(path.join(__dirname, "../engine.js"), "utf8"), browser);
+  for (const file of require("./scripts.js").engineScripts) vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), browser);
   const clone = structuredClone({ raw, battle, mv });
   const browserMaster = browser.self.Engine.buildMaster(clone.raw);
   const browserRates = browser.self.Engine.battleRates(clone.battle, 3, 0.2);

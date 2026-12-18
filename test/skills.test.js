@@ -32,7 +32,10 @@ const event = m.events.get(1);
   const once = E.accuracyFactor(master, 1, { breaks: 1 });
   const twice = E.accuracyFactor(master, 1, { breaks: 2 });
   assert.ok(Math.abs(twice - (0.7 * 3 + 0.3 * 3.25) / 5.75) < 0.002);
-  assert.ok(Math.abs(E.accuracyFactor(master, 1, { perfectRate: 0.9, breaks: 1.5 }) - 0.98 * (once + twice) / 2) < 1e-12);
+  // 1.5 breaks already account for more than the 0.5 non-Perfect notes. No additional Greats.
+  assert.ok(Math.abs(E.accuracyFactor(master, 1, { perfectRate: 0.9, breaks: 1.5 }) - (once + twice) / 2) < 1e-12);
+  // Two non-Perfect notes, one Miss and one Great among the four surviving notes.
+  assert.ok(Math.abs(E.accuracyFactor(master, 1, { perfectRate: 0.6, breaks: 1 }) - 0.95 * once) < 1e-12);
   assert.deepStrictEqual(E.playShares(master, 1, { breaks: 6 }), [[0, 1]]);
 }
 

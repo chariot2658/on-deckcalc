@@ -1,9 +1,11 @@
-// Saved-deck benchmark, including replay preparation and simulation; --helpers uses real Node worker threads.
+// Saved-deck or private-room benchmark, including replay preparation and simulation; --helpers uses real Node worker threads.
 // node test/speed.js [--all] [--score] [--fixed] [--breaks=2] [--repeat] [--helpers] [--quick] [--check-cache]
-//   [--helper-count=6] [--changed] [--data-root=path] [--roster=path] [--engine=path] [--worker=path] [--simulate=path] [--simworker=path] [--out=path] [--compare=path]
+//   [--search-mode=fast|standard|precise] [--helper-count=6] [--changed] [--data-root=path] [--roster=path] [--engine=path] [--worker=path] [--simulate=path] [--simworker=path] [--out=path] [--compare=path]
 //   [--songs=100003,100094,100087] [--max-level=27] [--difficulties=hard,expert] [--now=2026-10-18T00:00:00Z]
+// --pick tests a private room (optional --songs=...) instead of saved formations.
 // --fixture=path writes the init/request (tagged Map/Set JSON) for a browser test instead of running it.
 // --out saves the complete result (without timings) for an exact before/after comparison.
+// --max-rss-mb=8000 runs in a monitored thread and stops the benchmark if sampled process RSS exceeds 8000 MB.
 // --changed also compares a recalculation at 98% Perfect (saved as <out>.changed); use node --cpu-prof for profiles.
 // --data-root pins moenotes-masterdata/hk-tw-mo, data/music-data.json and data/replay, including helper workers.
 // --baseline skips the new candidate guarantees when measuring an older --worker/--engine implementation.
@@ -16,7 +18,31 @@ const assert = require("assert");
 const { Worker } = require("worker_threads");
 const loadReplay = require("./replay.js");
 const args = process.argv.slice(2);
+const pick = args.includes("--pick");
 const option = (name) => (args.find((a) => a.startsWith(`--${name}=`)) || "").slice(name.length + 3);
+if (args.some((arg) => arg.startsWith("--max-rss-mb="))) {
+  // Keep the monitor responsive during synchronous searches, including the no-helper fallback.
+  const limit = Number(option("max-rss-mb"));
+  assert.ok(Number.isFinite(limit) && limit > 0, "--max-rss-mb must be a positive number");
+  const runner = new Worker(__filename, { argv: args.filter((arg) => !arg.startsWith("--max-rss-mb=")) });
+  let peak = 0;
+  let exceeded = false;
+  const timer = setInterval(() => {
+    peak = Math.max(peak, process.memoryUsage.rss());
+    if (peak > limit * 1e6) {
+      exceeded = true;
+      clearInterval(timer);
+      console.error(`Stopping benchmark, process RSS exceeded ${limit} MB`);
+      runner.terminate();
+    }
+  }, 250);
+  runner.on("exit", (code) => {
+    clearInterval(timer);
+    console.log("sampled peak RSS (MB)", Math.ceil(peak / 1e6));
+    process.exitCode = exceeded ? 1 : code;
+  });
+  return;
+}
 const E = require(path.resolve(option("engine") || path.join(__dirname, "../engine.js")));
 const S = require(path.resolve(option("simulate") || path.join(__dirname, "../simulate.js")));
 const root = path.resolve(option("data-root") || path.join(__dirname, "../.."));
@@ -49,6 +75,7 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
     }
   };
   let failedSearch = false;
+  const failType = option("fail-task") || (args.includes("--fail-search") ? "search" : null);
   const context = vm.createContext({
     Engine: { ...E, search(input) {
       const out = E.search(input);
@@ -73,9 +100,9 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
       }
       postMessage(msg) {
         if (msg.type === "search") this.query = `${msg.input.musicIds.length} songs ${msg.input.multi.pickSong ? "individual" : "random"}`;
-        if (args.includes("--fail-search") && msg.type === "search" && !failedSearch) {
+        if (msg.type === failType && !failedSearch) {
           failedSearch = true;
-          throw new Error("injected search helper failure");
+          throw new Error("injected " + msg.type + " helper failure");
         }
         this.worker.postMessage(msg);
       }
@@ -83,7 +110,7 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
     } : undefined,
     self: { navigator: { hardwareConcurrency: Number(option("helper-count") || 6) + 1 }, postMessage(msg) {
       if (msg.type === "error") throw new Error(msg.message);
-      if (msg.type === "saved") {
+      if (msg.type === (pick ? "result" : "saved")) {
         result = msg;
         finishStage();
         console.log("stages", pass, stages);
@@ -107,6 +134,15 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
     accuracy: { perfectRate: 1, breaks: Number(option("breaks") || 0) },
     multi: { players: 5, auto: !args.includes("--fixed"), othersScore: 4 * 5e6, gekisouRank: 3, justRate: 0.5 },
   } };
+  if (pick) {
+    context.msg.type = "search";
+    context.msg.input.multi.pickSong = true;
+    context.msg.input.compareSongs = true;
+  }
+  if (option("search-mode")) {
+    assert.equal(E.searchBudget(option("search-mode")).id, option("search-mode"), "unknown --search-mode");
+    context.msg.input.searchMode = option("search-mode");
+  }
   if (args.includes("--quick")) {
     context.msg.input.members = members.slice(0, 14);
     context.msg.input.snaps = snaps.slice(0, 8);
@@ -129,11 +165,35 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
     stage = "prepare";
     stageStart = Date.now();
     for (const k of Object.keys(stages)) delete stages[k];
-    return vm.runInContext("savedDecks(msg)", context);
+    return vm.runInContext(pick ? "search(msg)" : "savedDecks(msg)", context);
+  };
+  const checkSongWinners = () => {
+    if (!pick || context.msg.input.objective !== "score" || args.includes("--baseline")) return;
+    const score = (d) => d.sim.mean * d.accuracy;
+    const memberKey = (d) => d.members.map((v) => v.id).sort().join(",");
+    const overall = new Map(result.results.map((d) => [memberKey(d), d]));
+    assert.equal(overall.size, result.results.length, "one overall result per member set");
+    for (const d of result.results) {
+      const id = d.chart.musicId;
+      const bySong = result.songs.find((row) => row.chart.musicId === id);
+      assert.ok(bySong?.sim && score(bySong) >= score(d), "the song winner must cover every replay on " + id);
+      // The song winner can be an even stronger overall result on another song.
+      if (score(bySong) > score(d)) {
+        const best = overall.get(memberKey(bySong));
+        assert.ok(best && score(best) >= score(bySong), "a stronger song winner must also rank overall");
+      }
+    }
   };
   await recalc("first");
   if (!result || result.error) throw new Error(JSON.stringify(result));
-  for (const s of args.includes("--baseline") ? [] : result.songs) {
+  if (failType) assert.ok(failedSearch, "expected a helper task of type " + failType);
+  if (pick) {
+    assert.ok(!result.random && result.results.length > 0);
+    assert.ok(!result.snapError && !result.rewardError && !result.scoreError);
+    assert.ok(result.results.every((d) => d.sim?.scores.length && Number.isFinite(d.sim.mean)));
+    checkSongWinners();
+  }
+  for (const s of pick || args.includes("--baseline") ? [] : result.songs) {
     assert.ok(s.best.simPay.value >= s.saved.simPay.value, "per-song best must include the saved formation at identical samples");
     if (s.all) assert.ok(s.best.simPay.value >= s.all.value, "per-song best must include the universal formation");
     const group = result.groups.find((g) => g.type === s.type);
@@ -151,20 +211,29 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
   const json = withoutStats(result);
   console.log("sha256", crypto.createHash("sha256").update(json).digest("hex"));
   if (option("out")) fs.writeFileSync(option("out"), json);
-  if (option("compare")) assert.strictEqual(json, fs.readFileSync(option("compare"), "utf8"), "before/after output must be exactly identical");
+  const compare = (actual, file) => {
+    const expected = fs.readFileSync(file, "utf8");
+    if (actual === expected) return;
+    let i = 0;
+    while (actual[i] === expected[i]) i++;
+    throw new Error(`Result differs from ${file} at character ${i + 1}`);
+  };
+  if (option("compare")) compare(json, option("compare"));
   if (args.includes("--repeat") || args.includes("--check-cache")) {
     await recalc("repeat");
     console.log("repeat", result.stats);
     assert.strictEqual(withoutStats(result), json, "cached output must be exactly identical");
-    assert.strictEqual(result.stats.runs, 0, "repeat must reuse every replay sample");
+    if (pick) assert.ok(result.stats.cached, "repeat must reuse the search");
+    else assert.strictEqual(result.stats.runs, 0, "repeat must reuse every replay sample");
   }
   if (args.includes("--changed")) {
     context.msg.input.accuracy.perfectRate = 0.98;
     await recalc("changed accuracy");
+    checkSongWinners();
     assert.ok(!result.stats.cached, "changed accuracy must recalculate");
     console.log("changed", result.stats);
     if (option("out")) fs.writeFileSync(option("out") + ".changed", withoutStats(result));
-    if (option("compare")) assert.strictEqual(withoutStats(result), fs.readFileSync(option("compare") + ".changed", "utf8"));
+    if (option("compare")) compare(withoutStats(result), option("compare") + ".changed");
     context.msg.input.accuracy.perfectRate = 1;
   }
   if (args.includes("--check-cache")) {
@@ -182,15 +251,16 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
       const original = obj[key];
       obj[key] = other;
       await recalc(`changed ${key}`);
-      assert.ok(result.stats.runs > 0, `${key} must invalidate affected samples`);
+      assert.ok(pick ? !result.stats.cached : result.stats.runs > 0, `${key} must invalidate affected samples`);
       obj[key] = original;
       await recalc(`restored ${key}`);
       assert.strictEqual(withoutStats(result), json, `${key} restored must reproduce the original`);
-      assert.strictEqual(result.stats.runs, 0, `${key} restored must reuse samples`);
+      if (pick) assert.ok(result.stats.cached, `${key} restored must reuse the search`);
+      else assert.strictEqual(result.stats.runs, 0, `${key} restored must reuse samples`);
     }
     vm.runInContext("self.onmessage({data: init})", context);
     await recalc("reinitialised");
-    assert.ok(result.stats.runs > 0, "master/replay init must clear cached samples");
+    assert.ok(pick ? !result.stats.cached : result.stats.runs > 0, "master/replay init must clear cached samples");
     assert.strictEqual(withoutStats(result), json, "reinitialisation must reproduce the original");
     console.log("cache: new request ID/clock, Just rate, opponent assumptions, power, master/replay OK");
   }

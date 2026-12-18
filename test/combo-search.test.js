@@ -37,7 +37,7 @@ const battle = E.battleFromMusicData(md);
 
   // Execute the browser UMD path (no require/module) and structured clone the same messages helpers receive.
   const browser = vm.createContext({ self: {} });
-  for (const file of ["engine.js", "simulate.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), browser);
+  for (const file of [...require("./scripts.js").engineScripts, "simulate.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), browser);
   const sid = scope.scoreIds[0], ctx = S.comboContext(m, scope.keys, scope.support, scope.idle);
   const btChart = { rank: 3, justRate: 0.5, percents: battle.byScore.get(sid).percents };
   const clone = structuredClone(browser.self.Simulate.comboBoostsWith(session, structuredClone(ctx), btChart, sid, scope.keys));

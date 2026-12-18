@@ -24,15 +24,33 @@ concurrency:
   group: data-check-${{ github.ref }}
 
 jobs:
+  offline:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: 離線回歸測試
+        run: |
+          node test/run.js --offline
+          python3 -I test/build-music-data.test.py
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - name: 資料版本
         id: inputs
+        shell: bash
         run: |
           master=$(git ls-remote https://github.com/StarMoe-org/moenotes-masterdata HEAD | cut -f1)
           etag=$(curl -fsSI --retry 3 https://chariot2658.github.io/on-deckcalc/music-data/music-data.json | tr -d '\r' | awk -F': ' 'tolower($1) == "etag" { print $2 }')
+          test -n "$master"
+          if [ -z "$etag" ]; then
+            etag=$(curl -fsSL --retry 3 --compressed https://chariot2658.github.io/on-deckcalc/music-data/music-data.json | sha256sum | cut -d' ' -f1)
+          fi
           echo "masterdata $master, music-data $etag"
           echo "master=$master" >> "$GITHUB_OUTPUT"
           echo "key=$(printf '%s %s %s' "$GITHUB_SHA" "$master" "$etag" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
@@ -81,68 +99,11 @@ jobs:
         id: replay
         if: steps.seen.outputs.cache-hit != 'true' && steps.wait.outputs.wait != 'true'
         run: node deckcalc/test/fetch-replay.js
-      # Every test runs even when an earlier one failed.
-      - name: power.test.js（綜合力）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
+      # Only use the checkout after data preparation. A scheduled cache hit skips the whole suite.
+      - name: 全卡池、全譜面、回放與搜尋驗證
+        if: steps.replay.conclusion == 'success'
         working-directory: deckcalc
-        run: node test/power.test.js
-      - name: search.test.js（活動點數、搜尋）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/search.test.js
-      - name: reward-replay.test.js（評級與活動收益）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/reward-replay.test.js
-      - name: coverage.test.js（每張卡的技能都有算到）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/coverage.test.js
-      - name: skills.test.js（演出技能、模擬）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/skills.test.js
-      - name: replay-runner.test.js（精簡傳輸與完整模擬一致）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/replay-runner.test.js
-      - name: gekisou.test.js（激奏）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/gekisou.test.js
-      - name: luck.test.js（LUCK 量條交互作用與搜尋上界）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/luck.test.js
-      - name: score.test.js（最高分數）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/score.test.js
-      - name: COMBO 技能組合（精度與搜尋上界）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: |
-          node test/check-combo-interactions.js --extended
-          node test/check-combo-interactions.js --extended --support=27
-          node test/combo-search.test.js
-          node test/combo-rank.test.js
-      - name: saved.test.js（預存隊伍候選與難度）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/saved.test.js
-      - name: arena.test.js（激奏舞台）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/arena.test.js
-      - name: try-skip.test.js（試煉演出活動與跳過模式）
-        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
-        working-directory: deckcalc
-        run: node test/try-skip.test.js
-      # Needs no music-data, so it also runs while the others wait for it.
-      - name: trial-ui.test.js（試煉輔助頁更新與達標判定）
-        if: ${{ !cancelled() && steps.seen.outputs.cache-hit != 'true' }}
-        working-directory: deckcalc
-        run: node test/trial-ui.test.js
+        run: node test/run.js --data --extended
 
       # Remembered whether the tests passed or not, so a failure mails once per combination, not hourly.
       - name: 記下測過的資料
