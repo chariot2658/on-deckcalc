@@ -262,6 +262,13 @@
     return feature(img, { x: t.x * img.width, y: t.y * img.height, w: t.w * img.width, h: t.h * img.height }, kind);
   }
 
+  // Detail scans use the whole illustration without a list frame. Coordinates
+  // below are relative to the scanner's 256 x 144 preview, not device pixels.
+  function snapCrop(img, x, y, w, h) {
+    const sx = img.width / 256, sy = img.height / 144;
+    return feature(img, { x: x * sx, y: y * sy, w: w * sx, h: h * sy }, "snap");
+  }
+
   // Frames differ a little by rarity and the grid is found at reduced size, so a few insets are tried.
   const INSET_DELTAS = [-0.015, 0, 0.015];
 
@@ -490,7 +497,7 @@
   }
 
   const api = {
-    KINDS, analyze, detectGrid, thumbFeature, identify, readLevel, fitAxis, levelGlyphs, levelDigits, digitFeature,
+    KINDS, analyze, detectGrid, thumbFeature, snapCrop, distance, identify, readLevel, fitAxis, levelGlyphs, levelDigits, digitFeature,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.Recognize = api;

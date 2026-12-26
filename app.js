@@ -1,4 +1,4 @@
-/* UI of the event deck calculator. Engine, Data, Recognize and SaveFile are globals. */
+/* UI of the event deck calculator. Engine, Data, Recognize, AndroidScan and SaveFile are globals. */
 (function () {
   "use strict";
 
@@ -242,6 +242,7 @@
   }
 
   async function loadAll(force) {
+    android = newAndroidScan();
     saveImp.token++;
     saveImp.preview = null;
     saveImp.busy = false;
@@ -2448,6 +2449,237 @@
   const saveImp = { preview: null, busy: false, message: "", token: 0 };
   const saveKeyStorage = "deckcalc:saveKey"; // Deliberately outside settings/roster exports.
 
+  // Android scans have independent previews. They never use importMaxLevel or removeMissing.
+  function newAndroidScan() {
+    return { mode: "both", limit: 0, busy: false, stop: false, rows: [], message: "", warning: false };
+  }
+  let android = newAndroidScan();
+
+  function reviewAndroidRow(row) {
+    const list = row.kind === "member" ? state.roster.members : state.roster.snaps;
+    const existing = list[row.id];
+    if (row.include && existing && Object.keys(AndroidScan.fields[row.kind]).some((k) => existing[k] > row[k])) {
+      row.warning = "數值比目前清單低，請核對";
+      row.include = false;
+    }
+    return row;
+  }
+
+  async function androidRequest(body) {
+    const res = await fetch("/api/android", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      cache: "no-store", signal: AbortSignal.timeout(60000),
+    });
+    if (res.status === 404 || res.status === 501) throw new Error("請用 start.cmd 啟動或重新啟動本機 DeckCalc。");
+    const result = await res.json();
+    if (!res.ok) throw new Error(result.error || "無法連上本機掃描服務。");
+    return result;
+  }
+
+  async function startAndroid() {
+    const job = android;
+    if (job.busy) return;
+    job.busy = true;
+    job.warning = job.stop = false;
+    job.message = "正在確認手機連線及遊戲畫面…";
+    renderAndroid();
+    const stopped = () => job !== android || job.stop;
+    const status = (s) => {
+      if (stopped()) return;
+      job.message = s;
+      const el = $("#android-status");
+      if (el) el.textContent = s;
+    };
+    let refs;
+    try {
+      await AndroidScan.scan({
+        mode: job.mode, limit: job.limit || 500, request: androidRequest, stopped,
+        onCard: async (card, count) => {
+          let feature;
+          if (card.kind === "snap") {
+            if (!refs) {
+              const result = await thumbRefs("snap", (d, n) => status(`正在準備快照縮圖 ${d} / ${n}`), stopped);
+              if (stopped()) return;
+              refs = result.refs;
+            }
+            const img = await loadThumb(card.preview);
+            try {
+              feature = AndroidScan.snapFeatures(pixels(img, img.width, img.height));
+            } finally {
+              img.close();
+            }
+          }
+          if (stopped()) return;
+          const row = reviewAndroidRow(AndroidScan.match(state.master, card, refs, feature));
+          // A continuation from the same card need not duplicate an already reviewed row.
+          const duplicate = row.id && !row.warning && job.rows.find((r) => r.kind === row.kind && r.id === row.id && !r.warning);
+          if (!duplicate) job.rows.push(row);
+          const c = (row.kind === "member" ? state.master.memberCards : state.master.snaps).get(row.id);
+          const name = c ? (row.kind === "member" ? cardName(c) : snapTitle(c)) : "請確認";
+          status(`已讀取${KIND_LABEL[row.kind]} ${count} 張 · ${name} Lv.${row.level || "?"} · 預覽共 ${job.rows.length} 張`);
+        },
+      });
+      job.message = job.stop ? "已停止，已讀取的結果保留在下方。" : "掃描結束，請核對下方結果。";
+    } catch (err) {
+      job.message = err.message + (job.rows.length ? " 已保留先前讀取的卡片。" : "");
+      job.warning = true;
+    } finally {
+      job.busy = false;
+      if (job === android) renderAndroid();
+    }
+  }
+
+  function androidRow(row, index) {
+    const member = row.kind === "member";
+    const cards = member ? state.master.memberCards : state.master.snaps;
+    const c = cards.get(row.id);
+    const name = (v) => `${rarityName(v._rarity)} · ${cardName(v)} · ${member ? memberTitle(v) : snapTitle(v)}`;
+    const max = AndroidScan.limits(state.master, row);
+    const img = c && (member ? Data.memberThumb : Data.snapThumb)(state.settings.region, c._assetID);
+    const select = row.warning || row.edit;
+    const options = select ? [...new Set([...row.candidates, ...cards.keys()])].map((id) => {
+      const opt = cards.get(id);
+      return opt ? `<option value="${id}" ${id === row.id ? "selected" : ""}>${esc(name(opt))}</option>` : "";
+    }).join("") : "";
+    return `<div class="android-row ${row.kind}" data-row="${index}">
+      <input type="checkbox" data-include aria-label="套用第 ${index+1} 張" ${row.include ? "checked" : ""}>
+      ${img ? `<img src="${img}" loading="lazy" alt="比對卡圖">` : "<span>？</span>"}
+      <div class="android-name">
+        ${select ? `<select data-pick aria-label="選擇卡片"><option value="">請選擇卡片</option>${options}</select>`
+          : `<button class="android-change" title="更換卡片">${esc(name(c))} ▾</button>`}
+        ${row.warning ? `<span class="warn">${esc(row.warning)}</span>` : ""}
+        ${row.preview ? `<details><summary>查看手機截圖</summary><img src="${row.preview}" alt="手機上的卡名或快照"></details>` : ""}
+      </div>
+      <div class="android-values">${Object.entries(AndroidScan.fields[row.kind]).map(([k, label]) =>
+        `<label>${label}<input type="number" min="1" step="1" max="${max[k] || 1}" data-value="${k}" value="${row[k] || ""}" placeholder="?"></label>`).join("")}</div>
+    </div>`;
+  }
+
+  function renderAndroid() {
+    const panel = $("#android-panel");
+    if (!panel || typeof AndroidScan === "undefined") return;
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+    const job = android;
+    const busy = job.busy;
+    const counts = ["member", "snap"].map((kind) => job.rows.filter((r) => r.kind === kind).length);
+    const review = job.rows.filter((r) => r.warning).length;
+    panel.innerHTML = `<h2>Android 自動掃描</h2>
+      ${local ? `<p class="note">連接一台已允許 USB 偵錯的手機，開啟繁中版遊戲（19.5:9 橫向全螢幕）。兩類一起掃描請從「樂團 TOP」開始，單類也可以從清單頂端或第一張詳情開始。請先清除遊戲篩選，掃描時保持解鎖並避免操作手機。</p>
+      <div class="row">
+        <label>掃描範圍 <select id="android-mode" ${busy ? "disabled" : ""}>${[["both","團員＋快照"],["member","僅團員"],["snap","僅快照"]].map(([v,t]) =>
+          `<option value="${v}" ${job.mode === v ? "selected" : ""}>${t}</option>`).join("")}</select></label>
+        <label>每類最多 <input id="android-limit" type="number" min="0" max="500" value="${job.limit}" ${busy ? "disabled" : ""}> 張（0 掃到底）</label>
+        ${busy ? '<button id="android-stop">停止掃描</button>' : '<button id="android-start">開始掃描</button>'}
+      </div>
+      <p class="note">由本機 ADB 翻卡並辨識，截圖不會上傳。掃描期間自動保持螢幕喚醒，不修改鎖屏設定。遇到重複畫面或無法辨識的頁面會停止。切換分頁會停止掃描，切換設定檔或重新整理會清除預覽。</p>`
+      : '<p class="note">掃描需要電腦上的 ADB 和本機服務，請在專案資料夾執行 start.cmd。</p>'}
+      ${!busy && !job.rows.length ? '<button class="ghost small" id="android-load">載入掃描結果 JSON</button><input hidden type="file" id="android-file" accept=".json,application/json">' : ""}
+      <div role="status" id="android-status" class="${job.warning ? "warn" : "muted"}">${esc(job.message)}</div>
+      ${!busy && job.rows.length ? `
+        <h3>團員 ${counts[0]} 張 · 快照 ${counts[1]} 張${review ? ` · <span class="warn">${review} 張請確認</span>` : ""}</h3>
+        <p class="note">數值可直接修改，未勾選的項目不會套用。只會更新「${esc(activeProfile().name)}」中勾選的卡片，保留其他卡片和玩家設定。</p>
+        <div class="android-list">${job.rows.map(androidRow).join("")}</div>
+        <div class="row imp-actions"><button id="android-apply"></button>
+          <button class="ghost" id="android-export">匯出勾選的掃描結果</button>
+          <button class="ghost" id="android-clear">清除預覽</button>
+          <span class="warn" id="android-error"></span>
+        </div>` : ""}`;
+    if (busy) {
+      $("#android-stop").onclick = (ev) => {
+        job.stop = true;
+        ev.currentTarget.disabled = true;
+        $("#android-status").textContent = "正在停止，等待目前步驟結束…";
+      };
+      return;
+    }
+    if (local) {
+      $("#android-mode").onchange = (ev) => { job.mode = ev.target.value; };
+      $("#android-start").onclick = () => {
+        const limit = $("#android-limit");
+        if (!limit.reportValidity()) return;
+        job.limit = Number(limit.value);
+        startAndroid();
+      };
+    }
+    if (!job.rows.length) {
+      $("#android-load").onclick = () => $("#android-file").click();
+      $("#android-file").onchange = async (ev) => {
+        const file = ev.target.files[0];
+        if (!file) return;
+        try {
+          if (file.size > 1024 * 1024) throw new Error("掃描結果檔過大。");
+          const json = JSON.parse(await file.text());
+          if (job !== android || job.busy || job.rows.length) return;
+          job.rows = AndroidScan.importScan(state.master, state.settings.region, json).map(reviewAndroidRow);
+          job.message = "已載入掃描檔，請核對後套用。";
+          job.warning = false;
+        } catch (err) {
+          job.message = err.message;
+          job.warning = true;
+        }
+        if (job === android) renderAndroid();
+      };
+      return;
+    }
+    const apply = $("#android-apply");
+    const download = $("#android-export");
+    download.onclick = () => {
+      const doc = AndroidScan.exportScan(state.master, state.settings.region, job.rows);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(doc, null, 2)], { type: "application/json" }));
+      a.download = "deckcalc-android-" + doc.region + ".json";
+      a.click();
+      URL.revokeObjectURL(a.href);
+    };
+    const check = () => {
+      const selected = job.rows.filter((r) => r.include);
+      apply.disabled = !selected.length;
+      apply.textContent = `套用 ${selected.length} 張到清單`;
+      $("#android-error").textContent = "";
+      if (selected.length) {
+        try {
+          AndroidScan.merge(state.master, state.roster, selected);
+        } catch (err) {
+          apply.disabled = true;
+          $("#android-error").textContent = err.message;
+        }
+      }
+      download.disabled = apply.disabled;
+    };
+    panel.querySelectorAll("[data-row]").forEach((el) => {
+      const row = job.rows[Number(el.dataset.row)];
+      const update = () => {
+        const max = AndroidScan.limits(state.master, row);
+        el.querySelectorAll("[data-value]").forEach((input) => { input.max = max[input.dataset.value] || 1; });
+        check();
+      };
+      $("[data-include]", el).onchange = (ev) => { row.include = ev.target.checked; check(); };
+      el.querySelectorAll("[data-value]").forEach((input) => {
+        input.oninput = () => { row[input.dataset.value] = Number(input.value); update(); };
+      });
+      const pick = $("[data-pick]", el);
+      if (pick) pick.onchange = () => {
+        row.id = Number(pick.value);
+        row.include = false;
+        renderAndroid();
+      };
+      else $(".android-change", el).onclick = () => { row.edit = true; renderAndroid(); };
+    });
+    check();
+    $("#android-clear").onclick = () => { job.rows = []; job.message = ""; renderAndroid(); };
+    apply.onclick = () => {
+      if (job !== android || job.busy || apply.disabled) return;
+      const merged = AndroidScan.merge(state.master, state.roster, job.rows);
+      state.roster = merged.roster;
+      saveRoster();
+      state.lastResults = null;
+      job.message = `已套用，新增 ${merged.added} 張、更新 ${merged.updated} 張。`;
+      job.warning = false;
+      job.rows = job.rows.filter((row) => !row.include);
+      renderAll();
+    };
+  }
+
   function savePanel() {
     const p = saveImp.preview;
     const count = (v) => Object.keys(v).length;
@@ -2560,7 +2792,7 @@
    * Features of every official thumbnail of one kind, downloaded once per masterdata version. Returns {refs, failed}:
    * a list with failed downloads is not kept, so the next screenshot tries those thumbnails again.
    */
-  async function thumbRefs(kind, onProgress) {
+  async function thumbRefs(kind, onProgress, stopped = () => false) {
     const key = state.settings.region + ":" + state.version.version;
     if (imp.refsKey !== key) {
       imp.refs = {};
@@ -2576,12 +2808,14 @@
     const refs = [];
     let next = 0, done = 0, failed = 0;
     const fetchNext = async () => {
-      while (next < list.length) {
+      while (next < list.length && !stopped()) {
         const it = list[next++];
         try {
           const img = await loadThumb(it.url);
           if (img) {
-            refs.push({ id: it.id, feat: Recognize.thumbFeature(pixels(img, img.width, img.height), kind) });
+            const data = pixels(img, img.width, img.height);
+            const extra = kind === "snap" ? AndroidScan.snapReference(data, m.snaps.get(it.id)._rarity) : {};
+            refs.push({ id: it.id, feat: Recognize.thumbFeature(data, kind), ...extra });
             if (img.close) img.close();
           }
         } catch (e) {
@@ -2592,7 +2826,7 @@
       }
     };
     await Promise.all(Array.from({ length: 8 }, fetchNext));
-    if (!failed) imp.refs[kind] = refs;
+    if (!failed && !stopped() && imp.refsKey === key) imp.refs[kind] = refs;
     return { refs, failed };
   }
 
@@ -2775,7 +3009,7 @@
       .map((s) => `<li>${esc(s.name)}：${s.error ? `<span class="warn">${esc(s.error)}</span>` : `${KIND_LABEL[s.kind]} ${s.count} 張${s.warn ? `，<span class="warn">${esc(s.warn)}</span>` : ""}`}</li>`)
       .join("");
     const chosen = entries.filter(([, e]) => e.include).length;
-    el.innerHTML = savePanel() + `
+    el.innerHTML = '<div id="android-panel" class="panel"></div>' + savePanel() + `
       <div class="panel">
         <h2>從遊戲截圖匯入</h2>
         <p class="note">在遊戲的「團員名單」或「快照清單」畫面截圖，排序方式不限。可以一次選多張，辨識完會先列出結果讓你檢查，按「套用」才會寫入清單。
@@ -2803,6 +3037,7 @@
       </div>`
           : ""
       }`;
+    renderAndroid();
     bindSavePanel();
     $("#imp-file", el).onchange = (ev) => importFiles(ev.target.files);
     const drop = $("#imp-drop", el);
@@ -3185,6 +3420,7 @@
   // Wiring
 
   function showTab(name) {
+    if (name !== "import" && android.busy) android.stop = true;
     document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("active", x.dataset.tab === name));
     document.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t.id === "tab-" + name));
     if (name === "trial") renderTrial();

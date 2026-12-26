@@ -1,6 +1,7 @@
 """Serves this folder on http://localhost:8765/ and asks the browser to revalidate every file, so an edited
 script is picked up on the next reload instead of an older cached copy.
 
+POST /api/android performs a single guarded step of the optional local ADB scanner.
 POST /api/roster saves the roster sent by the page (設定 → 同步到檔案) to presets/browser-roster-{profileId}.json
 (presets/browser-roster.json when the page sends no profile), so tools outside the browser can read what the browser
 holds. Only same-origin JSON requests are accepted: a page on another
@@ -15,7 +16,7 @@ import tempfile
 import threading
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+PORT = int(sys.argv[1]) if __name__ == "__main__" and len(sys.argv) > 1 else 8765
 PRESETS = os.path.join(ROOT, "presets")
 PROFILE_ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
 MAX_BODY = 4 * 1024 * 1024
@@ -25,7 +26,8 @@ ROSTER_REPLACE_LOCK = threading.Lock()
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def end_headers(self):
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store" if self.path == "/api/android" else "no-cache")
+        self.send_header("X-Frame-Options", "DENY")
         super().end_headers()
 
     def reply(self, code, obj):
@@ -37,22 +39,37 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path != "/api/roster":
+        android = self.path == "/api/android"
+        if not android and self.path != "/api/roster":
             return self.reply(404, {"error": "not found"})
         if self.headers.get("Origin") not in ORIGINS:
             return self.reply(403, {"error": "origin not allowed"})
-        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+        if android and self.headers["Origin"] != "http://" + self.headers.get("Host", ""):
+            return self.reply(403, {"error": "origin not allowed"})
+        if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if length <= 0 or length > MAX_BODY:
+        if length <= 0 or length > (1024 if android else MAX_BODY):
             return self.reply(413, {"error": "bad length"})
         try:
             data = json.loads(self.rfile.read(length).decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as e:
             return self.reply(400, {"error": f"bad json: {e}"})
+        if android:
+            if not isinstance(data, dict):
+                return self.reply(400, {"error": "bad scan request"})
+            try:
+                from android_scan import scanner, ScanError
+            except ImportError:
+                return self.reply(503, {"error": "請執行 python -m pip install opencv-python-headless numpy，再重新啟動 DeckCalc。"})
+            try:
+                result = scanner.request(data)
+            except ScanError as exc:
+                return self.reply(409, {"error": str(exc)})
+            return self.reply(200, result)
         if not isinstance(data, dict) or data.get("format") != "deckcalc-roster/1":
             return self.reply(400, {"error": "not a deckcalc roster"})
         profile = data.get("profileId")
