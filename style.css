@@ -283,3 +283,5 @@ table.songs .song-row.sel { background: var(--accent-soft); box-shadow: inset 3p
   white-space: nowrap;
 }
 .tabs button.attention::after { content: " ●"; color: var(--warn); }
+.save-preview { overflow: auto; max-height: 400px; margin-bottom: 16px; }
+.save-preview th, .save-preview td { padding: 6px 12px; white-space: nowrap; text-align: left; }

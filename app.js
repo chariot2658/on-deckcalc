@@ -1,5 +1,4 @@
-/* UI of the event deck calculator. Plain browser script: Engine (engine.js), Data (data.js) and Recognize
- * (recognize.js) are globals. */
+/* UI of the event deck calculator. Engine, Data, Recognize and SaveFile are globals. */
 (function () {
   "use strict";
 
@@ -243,6 +242,10 @@
   }
 
   async function loadAll(force) {
+    saveImp.token++;
+    saveImp.preview = null;
+    saveImp.busy = false;
+    saveImp.message = "";
     const region = state.settings.region;
     renderProfileSelect();
     setLoading("讀取 masterdata 版本…");
@@ -2442,6 +2445,86 @@
 
   // Cards read from screenshots, waiting for review ("member:12" -> entry), and thumbnail features per kind.
   const imp = { found: new Map(), shots: [], refs: {}, refsKey: null, busy: false, removeMissing: false, msg: "" };
+  const saveImp = { preview: null, busy: false, message: "", token: 0 };
+  const saveKeyStorage = "deckcalc:saveKey"; // Deliberately outside settings/roster exports.
+
+  function savePanel() {
+    const p = saveImp.preview;
+    const count = (v) => Object.keys(v).length;
+    return `<div class="panel" id="save-panel"><h2>遊戲存檔匯入</h2>
+      <p class="note">選取原始存檔，或帳號資料夾內的多個檔案。也支援已解密的 _player JSON / .gz。資料只在瀏覽器處理。
+      原始存檔需先在「設定」輸入金鑰。請先選好目前設定檔的區服：${esc(regionLabel(state.settings.region))}。</p>
+      <label class="drop ${saveImp.busy ? "busy" : ""}" id="save-drop"><input type="file" id="save-files" multiple hidden ${saveImp.busy ? "disabled" : ""}>
+      <strong>${saveImp.busy ? "正在讀取存檔…" : "選擇存檔或拖曳檔案到這裡"}</strong></label>
+      <p role="status" class="note">${esc(saveImp.message)}</p>
+      ${p ? `<h3>匯入預覽：${esc(p.name)} ${esc(p.profileId)}</h3>
+      <p>${esc(p.file)} · 成員卡 ${count(p.members)} 張 · 快照 ${count(p.snaps)} 張 · 角色 ${count(p.characterRanks)} 位 · 樂團道具 ${count(p.bandItems)} 件</p>
+      <p class="note">套用至「${esc(activeProfile().name)}」：完整取代卡片清單、角色等級和樂團道具；不在存檔中的卡片會移除。
+      T.G.W CARD 等級與計算設定保留。請確認帳號與區服正確，可先到設定匯出 JSON 備份。</p>
+      ${p.issues.length ? `<p class="warn">有 ${p.issues.length} 個欄位無法對應，請檢查區服或更新資料後重試；無法套用。</p><ul>${p.issues.slice(0, 10).map((v) => `<li>${esc(v)}</li>`).join("")}</ul>` : ""}
+      <details><summary>檢查卡片等級與技能</summary><div class="save-preview"><table><thead><tr><th>卡片</th><th>等級</th><th>特訓</th><th>覺醒／開放</th><th>演出技能</th><th>激奏技能</th></tr></thead><tbody>
+      ${Object.entries(p.members).map(([id, v]) => `<tr><td>${esc(cardName(state.master.memberCards.get(Number(id))))} #${id}</td><td>${v.level}</td><td>${v.awake}</td><td>${v.rank}</td><td>${v.skillLevel}</td><td>${v.gekisouSkillLevel}</td></tr>`).join("")}
+      ${Object.entries(p.snaps).map(([id, v]) => `<tr><td>${esc(snapTitle(state.master.snaps.get(Number(id))))} #${id}</td><td>${v.level}</td><td>—</td><td>${v.rank}</td><td>—</td><td>—</td></tr>`).join("")}</tbody></table></div></details>
+      <details><summary>檢查角色與樂團道具</summary><div class="save-preview"><table><tbody>
+      ${Object.entries(p.characterRanks).map(([id, v]) => `<tr><td>${esc(charName(Number(id)))}</td><td>Lv.${v}</td></tr>`).join("")}
+      ${Object.entries(p.bandItems).map(([id, v]) => `<tr><td>${esc(T(state.master.t.MasterBandItem.find((r) => r._id === Number(id))._nameTextId))}</td><td>Lv.${v}</td></tr>`).join("")}</tbody></table></div></details>
+      <div class="row"><button id="save-apply" ${p.issues.length ? "disabled" : ""}>套用存檔至目前清單</button><button class="ghost" id="save-cancel">取消</button></div>` : ""}</div>`;
+  }
+
+  function bindSavePanel() {
+    $("#save-files").onchange = (e) => importSaveFiles(e.target.files);
+    const drop = $("#save-drop");
+    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+    drop.ondragleave = () => drop.classList.remove("over");
+    drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); importSaveFiles(e.dataTransfer.files); };
+    if ($("#save-cancel")) $("#save-cancel").onclick = () => { saveImp.preview = null; renderImport(); };
+    if ($("#save-apply")) $("#save-apply").onclick = () => {
+      const p = saveImp.preview;
+      if (!p || p.issues.length || p.profile !== profiles.active || p.master !== state.master) return;
+      state.roster = { ...state.roster, members: p.members, snaps: p.snaps,
+        player: { ...state.roster.player, characterRanks: p.characterRanks, bandItems: p.bandItems } };
+      state.lastResults = null;
+      saveRoster();
+      saveImp.preview = null;
+      saveImp.message = "已套用存檔。可到成員卡、快照及設定檢查。";
+      renderAll();
+    };
+  }
+
+  async function importSaveFiles(files) {
+    if (saveImp.busy || !files.length) return;
+    const list = Array.from(files);
+    saveImp.preview = null;
+    if (list.length > 100) { saveImp.message = "請只選帳號資料夾內的檔案（最多 100 個）。"; renderImport(); return; }
+    const token = ++saveImp.token, master = state.master, profile = profiles.active;
+    saveImp.busy = true;
+    saveImp.message = "";
+    renderImport();
+    const found = [], errors = [];
+    // Yield before CPU work so the busy state is painted.
+    await new Promise((r) => setTimeout(r, 30));
+    for (const file of list) {
+      if (token !== saveImp.token) return;
+      try {
+        if (file.size > SaveFile.MAX_BYTES) throw new Error("檔案超過 32 MiB。");
+        const p = await SaveFile.decode(new Uint8Array(await file.arrayBuffer()), Data.safeGet(saveKeyStorage) || "");
+        found.push({ p, file });
+      } catch (e) { errors.push(file.name + "：" + e.message); }
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    if (token !== saveImp.token) return;
+    try {
+      if (!found.length) throw new Error(errors.slice(0, 3).join("；"));
+      const ids = new Set(found.map(({ p }) => String(p._profileId || "")));
+      if (ids.size > 1) throw new Error("選到多個帳號，請一次只選一個帳號的存檔。");
+      found.sort((a, b) => b.file.lastModified - a.file.lastModified || Number(a.file.name.endsWith("_bk")) - Number(b.file.name.endsWith("_bk")));
+      const selected = found[0];
+      saveImp.preview = { ...SaveFile.mapPlayer(selected.p, master), file: selected.file.name, master, profile };
+      saveImp.message = `找到 ${found.length} 份玩家存檔，選用修改時間最新的一份；略過 ${errors.length} 個其他檔案。`;
+    } catch (e) { saveImp.message = e.message; }
+    saveImp.busy = false;
+    renderImport();
+  }
   const KIND_LABEL = { member: "成員卡", snap: "快照" };
 
   /**
@@ -2692,7 +2775,7 @@
       .map((s) => `<li>${esc(s.name)}：${s.error ? `<span class="warn">${esc(s.error)}</span>` : `${KIND_LABEL[s.kind]} ${s.count} 張${s.warn ? `，<span class="warn">${esc(s.warn)}</span>` : ""}`}</li>`)
       .join("");
     const chosen = entries.filter(([, e]) => e.include).length;
-    el.innerHTML = `
+    el.innerHTML = savePanel() + `
       <div class="panel">
         <h2>從遊戲截圖匯入</h2>
         <p class="note">在遊戲的「團員名單」或「快照清單」畫面截圖，排序方式不限。可以一次選多張，辨識完會先列出結果讓你檢查，按「套用」才會寫入清單。
@@ -2720,6 +2803,7 @@
       </div>`
           : ""
       }`;
+    bindSavePanel();
     $("#imp-file", el).onchange = (ev) => importFiles(ev.target.files);
     const drop = $("#imp-drop", el);
     drop.ondragover = (ev) => (ev.preventDefault(), drop.classList.add("over"));
@@ -2821,6 +2905,11 @@
       .join("");
     el.innerHTML = `
       <div class="panel">
+        <h2>存檔金鑰</h2><p class="note">原始存檔使用 64 位十六進位金鑰。金鑰只儲存在此瀏覽器，不包含在清單匯出或同步檔案內。</p>
+        <label class="field"><span>解密金鑰</span><input id="save-key" type="password" autocomplete="off" spellcheck="false" maxlength="64"></label>
+        <div class="row"><button id="save-key-store">儲存金鑰</button><button class="ghost" id="save-key-clear">清除金鑰</button><span id="save-key-status" role="status"></span></div>
+      </div>
+      <div class="panel">
         <h2>設定檔</h2>
         <div class="row">
           <label class="field"><span>名稱</span><input type="text" id="profileName" maxlength="40" value="${esc(prof.name)}"></label>
@@ -2888,6 +2977,20 @@
         <p class="note" id="syncMsg"></p>
         <textarea id="rosterJson" readonly hidden></textarea>
       </div>`;
+    $("#save-key").value = Data.safeGet(saveKeyStorage) || "";
+    $("#save-key-store").onclick = () => {
+      try {
+        const key = $("#save-key").value.trim();
+        SaveFile.hexKey(key);
+        Data.safeSet(saveKeyStorage, key);
+        $("#save-key-status").textContent = Data.safeGet(saveKeyStorage) === key ? "已儲存" : "無法儲存，請檢查瀏覽器儲存空間。";
+      } catch (e) { $("#save-key-status").textContent = e.message; }
+    };
+    $("#save-key-clear").onclick = () => {
+      Data.safeRemove(saveKeyStorage);
+      $("#save-key").value = "";
+      $("#save-key-status").textContent = "已清除";
+    };
     renderBackupHint();
     $("#profileName").onchange = (e) => {
       const name = e.target.value.trim();

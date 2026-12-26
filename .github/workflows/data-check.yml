@@ -82,6 +82,10 @@ jobs:
         if: steps.seen.outputs.cache-hit != 'true' && steps.wait.outputs.wait != 'true'
         run: node deckcalc/test/fetch-replay.js
       # Every test runs even when an earlier one failed.
+      - name: savefile.test.js (local save import)
+        if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
+        working-directory: deckcalc
+        run: node test/savefile.test.js
       - name: power.test.js（綜合力）
         if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}
         working-directory: deckcalc
