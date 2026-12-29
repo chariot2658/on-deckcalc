@@ -43,7 +43,7 @@ jobs:
         run: |
           master=$(curl -fsSL --retry 3 https://raw.githubusercontent.com/StarMoe-org/moenotes-masterdata/main/current_version.json | jq -er '.regions["hk-tw-mo"].version')
           charts=$(jq -er .servers.intl.sha256 charts/manifest.json)
-          tool=$(cat deckcalc/tools/build-music-data.py deckcalc/tools/publish-music-data.js deckcalc/tools/fetch-charts.py deckcalc/charts.js deckcalc/tools/deck-model.json deckcalc/tools/deck-model-tolerance.patch deckcalc/tools/deck-gekisou-levels.patch | sha256sum | cut -c1-32)
+          tool=$(cat deckcalc/tools/build-music-data.py deckcalc/tools/publish-music-data.js deckcalc/tools/fetch-charts.py deckcalc/charts.js deckcalc/tools/deck-model.json deckcalc/tools/deck-model-tolerance.patch deckcalc/tools/deck-gekisou-levels.patch deckcalc/tools/deck-song-band.patch | sha256sum | cut -c1-32)
           echo "masterdata $master, charts $charts, tool $tool"
           echo "key=music-data-$(printf '%s ' "$master" "$charts" "$tool" "$DECK_COMMIT" "$NNNOTES_COMMIT" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
 
@@ -79,7 +79,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: deck-bin
-          key: deck-bin-${{ env.DECK_COMMIT }}-${{ hashFiles('deckcalc/tools/deck-model-tolerance.patch', 'deckcalc/tools/deck-gekisou-levels.patch') }}
+          key: deck-bin-${{ env.DECK_COMMIT }}-${{ hashFiles('deckcalc/tools/deck-model-tolerance.patch', 'deckcalc/tools/deck-gekisou-levels.patch', 'deckcalc/tools/deck-song-band.patch') }}
       - uses: actions/checkout@v7
         if: steps.data.outputs.cache-hit != 'true' && steps.deck-bin.outputs.cache-hit != 'true'
         with:
@@ -91,6 +91,7 @@ jobs:
         run: |
           patch -p1 -d ournotes-deck < deckcalc/tools/deck-model-tolerance.patch
           patch -p1 -d ournotes-deck < deckcalc/tools/deck-gekisou-levels.patch
+          patch -p1 -d ournotes-deck < deckcalc/tools/deck-song-band.patch
           (cd ournotes-deck && cargo build --release -p ournotes-search --bin ournotes-deck)
           mkdir -p deck-bin
           cp ournotes-deck/target/release/ournotes-deck deck-bin/

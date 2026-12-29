@@ -81,6 +81,7 @@
       gekisouSkills: byId(t.MasterGekisouSkill),
       gekisouSupportSkills: byId(t.MasterGekisouSupportSkill),
       musics: byId(t.MasterLiveMusic),
+      bandsByScore: new Map(t.MasterLiveMusic.flatMap((mu) => DIFFS.map(([key]) => [mu[key], mu._bandIDs || []]))),
       musicScores: byId(t.MasterLiveMusicScore),
       events: byId(t.MasterEvent),
       param: (k) => Number(params.get(k)),
@@ -1265,9 +1266,9 @@
   // Effect types that can change the score of an all-Perfect play. Heal (3001), guard (3003) and Great to Perfect
   // (12006) cannot.
   const SNAP_SCORE_EFFECTS = new Set([2000, 2001, 2002, 2003, 2004, 2005, 15000]);
-  // Condition types that do not read the paired member: its own live skill starting (4010, 5020), never in a solo
+  // Condition types that do not read the paired member: its own live skill starting (4010, 5020), song band (4013), never in a solo
   // live (8000) and the life (2000–2004). 5000 reads the paired member and is evaluated here.
-  const PAIR_FREE_CONDITIONS = new Set([4010, 5020, 8000, 2000, 2001, 2002, 2003, 2004]);
+  const PAIR_FREE_CONDITIONS = new Set([4010, 4013, 5020, 8000, 2000, 2001, 2002, 2003, 2004]);
 
   /**
    * What decides the score a snap `s` adds paired with member `v` (views): the member's live skill and level, the
@@ -1642,11 +1643,15 @@
     return acc;
   }
 
-  /** Whether member `v` meets the member conditions (5000) of snap skill row `e`. */
-  function snapRowHolds(m, v, e) {
+  /** Whether member `v` meets the member conditions (5000) and, given a score, song conditions (4013) of snap skill row `e`. */
+  function snapRowHolds(m, v, e, scoreId) {
     for (const cs of e._skillConditionGroup > 0 ? m.conditionSets.get(e._skillConditionGroup) || [] : []) {
       for (const cid of cs._conditionIds) {
         const c = m.skillConditions.get(cid);
+        if (c && c._conditionType === 4013 && scoreId != null) {
+          const bands = m.bandsByScore.get(scoreId) || [];
+          if (c._conditionTargetIDs.some((id) => bands.includes(m.skillTargets.get(id)._bandID)) !== c._isPositive) return false;
+        }
         if (c && c._conditionType === 5000 && matchesAny(v, targetsOf(m, c._conditionTargetIDs)) !== c._isPositive) return false;
       }
     }
@@ -1654,11 +1659,11 @@
   }
 
   /** The seconds snap `s` extends member `v`'s live skill by (15000 rows whose member conditions `v` meets). */
-  function snapExtension(m, v, s) {
+  function snapExtension(m, v, s, scoreId) {
     let ext = 0;
     for (const [id, level] of (s && s.supportSkills) || []) {
       for (const e of m.supportSkillEffects.get(id + ":" + level) || []) {
-        if (e._skillEffectType === 15000 && snapRowHolds(m, v, e)) ext += e._effectValue / 1000;
+        if (e._skillEffectType === 15000 && snapRowHolds(m, v, e, scoreId)) ext += e._effectValue / 1000;
       }
     }
     return ext;
@@ -1707,7 +1712,7 @@
     const w = skillWeights && skillWeights.byScore.get(scoreId);
     const rate = skillWeights && skillWeights.noteRate && skillWeights.noteRate.get(scoreId);
     members.forEach((v, i) => {
-      const ext = snapExtension(m, v, snaps[i]);
+      const ext = snapExtension(m, v, snaps[i], scoreId);
       if (ext) r += (liveSkillRate(m, [v], scoreId, skillWeights) * ext) / 5;
       if (!w || !rate || !v.liveSkillId) return;
       for (const e of snapRamps(m, v, snaps[i])) {
@@ -2444,9 +2449,10 @@
           const k = snapSkillKey(m, v, s);
           return k ? "=" + k : null;
         }
+        // Equal total extensions can apply to different songs. Keep their skill IDs in the cache key.
         const ext = v.liveSkillId ? snapExtension(m, v, s) : 0;
         const ramps = v.liveSkillId ? snapRamps(m, v, s).map((e) => e._id).join(",") : "";
-        return ext || ramps ? v.liveSkillId + ":" + v.liveSkillLevel + "|" + ext + "|" + ramps : null;
+        return ext || ramps ? v.liveSkillId + ":" + v.liveSkillLevel + "|" + ext + "|" + (ext ? s.supportSkills.join(";") : "") + "|" + ramps : null;
       }));
       const key = roughKeys.get(v)[j];
       if (!key) return null;
