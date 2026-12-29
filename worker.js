@@ -549,11 +549,32 @@ async function search(msg) {
       ...input, replayPayoff: true, topK: Math.max(random ? budget.savedPool : budget.replayPool, topK), compareSongs: input.compareSongs || smallScope,
       songTopK: smallScope ? budget.replayPool : budget.songPool, chartCandidateMargin: input.perMinute || smallScope ? 1 : budget.chartMargin,
     } : scoreReplay ? { ...input, topK: Math.max(budget.replayPool, topK) } : input;
+    // For a large private room the next song can be searched while the
+    // previous song's candidates play. Keep one search and its full scope.
+    const early = eventReplay && pool && !smallScope && opts.compareSongs && input.mode === "normal" &&
+      input.multi?.pickSong && input.multi.auto && !input.accuracy?.breaks ? pool.prefetch() : null;
+    if (early) {
+      const cx = gekisouCtx(input);
+      opts.onSongCandidates = (decks, gekisou) => {
+        try {
+          for (const d of decks) for (const c of d.chartCandidates || [d]) {
+            const task = rewardTask(c, gekisou, false, cx, budget);
+            const key = replayKey(cx, task);
+            if (!replayRuns.has(key)) early.send(key, task);
+          }
+        } catch (err) {
+          // Preparation errors still belong to rerankRewards, where the
+          // estimated decks are available as a fallback.
+          opts.onSongCandidates = null;
+          console.warn("early replay unavailable", err);
+        }
+      };
+    }
     const out = Engine.search(opts);
     let rewardError = null;
     if (eventReplay && out.results.length) {
       try {
-        Object.assign(out, await rerankRewards(input, out, msg.id, pool));
+        Object.assign(out, await rerankRewards(input, out, msg.id, pool, early));
       } catch (err) {
         session = null;
         rewardError = String((err && err.message) || err);
@@ -710,7 +731,19 @@ function settleDeck(input, d, sim, pay) {
   return next;
 }
 
-async function rerankRewards(input, out, id, pool) {
+function rewardTask(d, gekisou, random, cx, budget) {
+  const sid = d.chart.scoreId;
+  const members = d.members.map((v) => ({ id: v.id, skillLevel: v.liveSkillLevel, gekisouSkillLevel: v.gekisouSkillLevel }));
+  const snaps = d.snaps.map((x) => x ? { id: x.id, rank: x.rank } : null);
+  const gk = gekisou && { ...gekisou, justBoost: Engine.deckJustBoost(d, gekisou.justRate) };
+  const samples = random ? (cx.battle?.byScore.get(sid)?.luck ? budget.showRuns : budget.rankRuns) : undefined;
+  return {
+    type: "rewardScores", patch: cx.patch, scoreId: sid, power: d.displayPower,
+    perf: Simulate.performers(master, members, snaps), gekisou: replayGekisou(sid, gk, cx.battle, d.rankModel, samples || budget.rewardSeeds), samples,
+  };
+}
+
+async function rerankRewards(input, out, id, pool, early = null) {
   const budget = Engine.searchBudget(input.searchMode);
   const cx = gekisouCtx(input);
   const candidates = new Map();
@@ -724,18 +757,8 @@ async function rerankRewards(input, out, id, pool) {
     if (!candidates.has(key)) candidates.set(key, c);
   }
   const decks = [...candidates.values()];
-  const tasks = decks.map((d) => {
-    const sid = d.chart.scoreId;
-    const members = d.members.map((v) => ({ id: v.id, skillLevel: v.liveSkillLevel, gekisouSkillLevel: v.gekisouSkillLevel }));
-    const snaps = d.snaps.map((x) => x ? { id: x.id, rank: x.rank } : null);
-    const gk = out.gekisou && { ...out.gekisou, justBoost: Engine.deckJustBoost(d, out.gekisou.justRate) };
-    const samples = out.random ? (cx.battle?.byScore.get(sid)?.luck ? budget.showRuns : budget.rankRuns) : undefined;
-    return {
-      type: "rewardScores", patch: cx.patch, scoreId: sid, power: d.displayPower,
-      perf: Simulate.performers(master, members, snaps), gekisou: replayGekisou(sid, gk, cx.battle, d.rankModel, samples || budget.rewardSeeds), samples,
-    };
-  });
-  const sims = await replayTasks(tasks, cx, id, pool);
+  const tasks = decks.map((d) => rewardTask(d, out.gekisou, out.random, cx, budget));
+  const sims = await replayTasks(tasks, cx, id, pool, early);
   requireReplays(tasks, sims);
   const models = new Map();
   const scored = new Map([...candidates.keys()].map((key, i) => {
@@ -775,10 +798,13 @@ async function rerankRewards(input, out, id, pool) {
   return { results, songs, replayedRewards };
 }
 
-async function replayTasks(tasks, cx, id, pool = null) {
+function replayKey(cx, { type, scoreId, power, perf, gekisou, samples }) {
+  return JSON.stringify([cx.key, type, scoreId, power, perf, gekisou, samples]);
+}
+
+async function replayTasks(tasks, cx, id, pool = null, early = null) {
   const cache = replayRuns;
-  const keys = tasks.map(({ type, scoreId, power, perf, gekisou, samples }) =>
-    JSON.stringify([cx.key, type, scoreId, power, perf, gekisou, samples]));
+  const keys = tasks.map((task) => replayKey(cx, task));
   const sims = keys.map((key) => recent(cache, key));
   // Send identical jobs only once, but restore the caller's input order even after LRU eviction.
   const missingByKey = new Map();
@@ -797,10 +823,17 @@ async function replayTasks(tasks, cx, id, pool = null) {
     report();
   };
   report();
-  const helpers = pool || helperPool(missing.length);
-  if (helpers && missing.length > 1) {
+  if (early) {
+    await early.finish((key, sim) => {
+      const i = missingByKey.get(key);
+      if (i !== undefined && usableReplay(sim)) finish(i, sim);
+    });
+  }
+  const todo = missing.filter((i) => sims[i] === undefined);
+  const helpers = pool || helperPool(todo.length);
+  if (helpers && todo.length > 1) {
     try {
-      await helpers.run(missing.map((i) => tasks[i]), (j, sim) => finish(missing[j], sim), () => {});
+      await helpers.run(todo.map((i) => tasks[i]), (j, sim) => finish(todo[j], sim), () => {});
     } catch (err) {
       console.warn("replay helpers failed", err);
     } finally {
@@ -935,11 +968,12 @@ function splitRateWork(charts, capacity) {
 function lazyPool() {
   if (typeof Worker === "undefined" || HELPERS < 2) return null;
   let pool;
+  const get = () => pool === undefined ? (pool = helperPool(HELPERS)) : pool;
   return {
+    prefetch: () => get()?.prefetch(),
     run(tasks, ...args) {
       if (!tasks.length) return;
-      if (pool === undefined) pool = helperPool(HELPERS);
-      if (!pool) throw new Error("no working helpers");
+      if (!get()) throw new Error("no working helpers");
       return pool.run(tasks, ...args);
     },
     close() { pool?.close(); },
@@ -980,6 +1014,57 @@ function helperPool(n) {
     return null;
   }
   return {
+    // While Engine.search is synchronous the coordinator cannot receive
+    // replies. Queue jobs directly on the helpers, tagging replies so that
+    // even out-of-order results cannot change a formation's simulation.
+    // A failed helper leaves its unfinished keys for replayTasks to retry.
+    prefetch() {
+      const keys = [];
+      const seen = new Set();
+      const ready = [];
+      let deliver = (key, sim) => ready.push([key, sim]);
+      const queues = helpers.filter((h) => !failedHelpers.has(h)).map((h) => {
+        const jobs = new Set();
+        let complete;
+        const drained = new Promise((resolve) => { complete = resolve; });
+        pending.set(h, complete);
+        h.onmessage = ({ data }) => {
+          if (data.type !== "done" || !jobs.delete(data.job)) {
+            fail(h, new Error(data.message || "invalid replay reply"));
+            return;
+          }
+          deliver(keys[data.job], data.out);
+          if (!jobs.size) complete();
+        };
+        return { h, jobs, drained };
+      });
+      let next = 0;
+      return {
+        send(key, task) {
+          if (!queues.length || seen.has(key)) return;
+          const job = keys.length;
+          const { h, jobs } = queues[next++ % queues.length];
+          if (failedHelpers.has(h)) return;
+          keys.push(key);
+          seen.add(key);
+          jobs.add(job);
+          try {
+            h.postMessage({ ...task, replay, job });
+          } catch (err) {
+            fail(h, err);
+          }
+        },
+        async finish(onResult) {
+          deliver = onResult;
+          for (const [key, sim] of ready) deliver(key, sim);
+          await Promise.all(queues.map((q) => q.jobs.size ? q.drained : null));
+          for (const { h } of queues) {
+            pending.delete(h);
+            h.onmessage = null;
+          }
+        },
+      };
+    },
     // Sends each task (a simworker.js message) to the next free helper: onDone(k, out) with task k's reply,
     // onProgress(k, done) meanwhile. A helper's failure rejects, leaving the tasks not done to the caller.
     async run(tasks, onDone, onProgress, concurrency = helpers.length) {

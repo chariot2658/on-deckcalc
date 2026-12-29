@@ -1235,12 +1235,12 @@
     // chart's rate and its members' skills (`jw.delta`, added to the deck's pair rate) and its pairs (supOf at the
     // profile). The snap DP carries the profile in its states (snapStates' `jd`). Bounds play every deck at the strongest
     // profile five snaps make (`jw.top(5)`), where gains only rise, and also without windows, as JUST時機支援's gains fall.
-    const jw = (() => {
+    function justWindows(active) {
       // At Just rate 0 or 1 (or none: battleRates takes 1) a window changes nothing (widenedJustRate).
       if (!bt || !(multi.justRate > 0 && multi.justRate < 1)) return { on: false };
       const isWin = snaps.map((s) => (s.gekisouSupportSkills || []).some(([id, lv]) => justWindowRows(m, id, lv).rows.length > 0));
       const justIdx = [];
-      chartList.forEach((c, i) => ((battle.byScore.get(c.scoreId) || { missions: [] }).missions.includes(3) && justIdx.push(i)));
+      for (const c of active) if (battle.byScore.get(c.scoreId)?.missions.includes(3)) justIdx.push(chartIdx.get(c));
       if (!isWin.some(Boolean) || !justIdx.length) return { on: false };
       const isJust = new Uint8Array(chartList.length);
       for (const i of justIdx) isJust[i] = 1;
@@ -1249,7 +1249,8 @@
       const bts = new Map(); // profile key -> battleRates
       const btOf = (prof) => {
         if (!prof) return bt;
-        if (!bts.has(prof.key)) bts.set(prof.key, battleRates(battle, gekisouRanks(multi), multi.justRate, prof, only));
+        if (!bts.has(prof.key)) bts.set(prof.key, battleRates(battle, gekisouRanks(multi), multi.justRate, prof, only,
+          randomSong && !scoreMode ? bt : null));
         return bts.get(prof.key);
       };
       // One object per profile key, so that caches can key on it.
@@ -1395,7 +1396,8 @@
         return winRows.get(v);
       };
       return { on: true, isWin, justIdx, isJust, btOf, add, wins, winRow, skillAt, delta, deltaAt, top };
-    })();
+    }
+    let jw = justWindows(chartList);
     // Gekisou interactions the pairs miss (gekisouSupportTerms measured each support skill beside a member whose own
     // Gekisou skill does nothing): a member's LUCK gauge skill brings more rushes, which every LUCKY RUSH 分數UP of the
     // deck acts in (luckGaugeBoost), and a member's COMBO count-up skill makes every COMBO-stacking support skill of the
@@ -1478,7 +1480,7 @@
     // Just and boost profiles are one object per key (jw, boostOf), so the caches key on them.
     const supCache = new Map(); // key -> {all, rush, combo: [by match] (the parts a profile raises, or null), by: boost profile -> gains} or null
     const supAt = new Map(); // Just profile -> key -> the same at it
-    const supOf = (v, j, g = null, prof = null) => {
+    const supportEntry = (v, j, prof) => {
       if (!supKeys.has(v)) {
         supKeys.set(v, snaps.map((s) => {
           const plan = supportPlan(m, battle, v, s, input.gekisouSupportLevels);
@@ -1502,7 +1504,7 @@
         for (const t of key0) if (t.kind) parts[t.kind === "rush" ? "rush" : "combo" + t.match] = new Float64Array(nC);
         const b = prof ? jw.btOf(prof) : bt;
         // A Just profile changes only charts with a JUST range: the others copy the gains without one.
-        const e0 = prof ? (supOf(v, j), supCache.get(key0)) : null;
+        const e0 = prof ? supportEntry(v, j, null) : null;
         chartList.forEach((c, i) => {
           if (prof && !jw.isJust[i]) {
             if (e0) {
@@ -1527,14 +1529,18 @@
         if (e0 && same(all, e0.all) && same(rush, e0.rush) && same(combo[0], e0.combo[0]) && same(combo[1], e0.combo[1])) cache.set(key0, e0);
         else cache.set(key0, some(all) ? { all, rush, combo, by: new Map() } : null);
       }
-      const e = cache.get(key0);
+      return cache.get(key0);
+    };
+    const boostedGain = (e, g, i) => e.all[i] + (e.rush ? g.rush[i] * e.rush[i] : 0) +
+      (e.combo[0] ? g.combo[0][i] * e.combo[0][i] : 0) + (e.combo[1] ? g.combo[1][i] * e.combo[1][i] : 0);
+    const supOf = (v, j, g = null, prof = null) => {
+      const e = supportEntry(v, j, prof);
       if (!e || !g || !(e.rush || e.combo[0] || e.combo[1])) return e ? e.all : null;
       const key = !e.rush ? g.combo : e.combo[0] || e.combo[1] ? g : g.rush;
       let a = e.by.get(key);
       if (!a) {
         a = new Float64Array(e.all.length);
-        for (let i = 0; i < a.length; i++) a[i] = e.all[i] + (e.rush ? g.rush[i] * e.rush[i] : 0) +
-          (e.combo[0] ? g.combo[0][i] * e.combo[0][i] : 0) + (e.combo[1] ? g.combo[1][i] * e.combo[1][i] : 0);
+        for (let i = 0; i < a.length; i++) a[i] = boostedGain(e, g, i);
         e.by.set(key, a);
       }
       return a;
@@ -1583,22 +1589,29 @@
       }
       return byGain.get(b);
     };
-    const pairOf = (v, j, g = null, prof = null) => {
+    const regularPair = (v, j) => {
+      let b = roughOf(v, j);
+      const loss = pairLoss && pairLoss(v, j);
+      if (loss) {
+        if (!lossOffsets.has(loss)) lossOffsets.set(loss, loss.map((x) => -x));
+        b = combine(b, lossOffsets.get(loss));
+      }
+      return great ? combine(b, great.gain(v, j)) : b;
+    };
+    const pairRow = (v, g, prof) => {
       let byG = pairCache.get(v);
       if (!byG) pairCache.set(v, (byG = new Map()));
       let byP = byG.get(g);
       if (!byP) byG.set(g, (byP = new Map()));
       let row = byP.get(prof);
       if (!row) byP.set(prof, (row = new Array(snaps.length)));
+      return row;
+    };
+    const pairOf = (v, j, g = null, prof = null) => {
+      const row = pairRow(v, g, prof);
       if (row[j] === undefined) {
         const a = gkSup ? supOf(v, j, g, prof) : null;
-        let b = roughOf(v, j);
-        const loss = pairLoss && pairLoss(v, j);
-        if (loss) {
-          if (!lossOffsets.has(loss)) lossOffsets.set(loss, loss.map((x) => -x));
-          b = combine(b, lossOffsets.get(loss));
-        }
-        row[j] = combine(a, great ? combine(b, great.gain(v, j)) : b);
+        row[j] = combine(a, regularPair(v, j));
       }
       return row[j];
     };
@@ -1999,10 +2012,29 @@
       return a;
     };
     const rooms = new Map();
+    const roomBest = oppLevels && new Int32Array(oppLevels.length);
     const roomOf = (c) => {
       if (!rooms.has(c.musicId)) rooms.set(c.musicId, roomRanks(oppLevels, levelThresholds(c)));
       return rooms.get(c.musicId);
     };
+    // A chosen song must reach the incumbent on ONE chart. The ordinary
+    // optimistic table may pick a different chart at every opponent level.
+    // Relax both the bonus and the target (roundoff in the weighted sum).
+    const targets = new Map();
+    function roomTarget(c, s, floor) {
+      const pb = s.pt + maxSnapPoint, ib = s.it + maxSnapItem;
+      const key = c.musicId + "/" + pb + "/" + ib;
+      let entry = targets.get(key);
+      if (!entry || entry.floor !== floor) {
+        const values = [];
+        for (const [r] of levelThresholds(c)[0]) {
+          values[r] = scoreOf(eventPoints(pb, rate, pay.points.get(r) || 0), eventItems(pay.items.get(r) || 0, ib, rate), r);
+        }
+        entry = { floor, need: roomOf(c).minimum(values, slack(floor)) };
+        targets.set(key, entry);
+      }
+      return entry.need;
+    }
     // An optimistic table (`opt`) bounds the expected payoff by each level on its own chart, at the best play share
     // (choose); per level the step table at its thresholds (mixSubs, built when needed) gives the power breakpoints
     // between which that bound is constant. A mean table holds the `cands` (with their rate `rp`) that give the
@@ -2067,22 +2099,18 @@
       if (rt.cands) return chooseExpected(rt, power, pb, ib);
       if (rt.mix) {
         // A bound: each level of the others' total on its own chart (the step tables' arithmetic; powers are whole).
+        // Look up all levels together. Keep the original opponent order and the
+        // last chart's fallback rank when no chart reaches a threshold.
+        const ranks = roomBest;
+        ranks.fill(-1);
+        for (const c of rt.list) {
+          const row = roomOf(c).at(power * rt.rate.get(c));
+          for (let j = 0; j < ranks.length; j++) if (row[j] > ranks[j]) ranks[j] = row[j];
+        }
+        const last = levelThresholds(rt.list[rt.list.length - 1]);
         let sc = 0;
         for (let j = 0; j < oppLevels.length; j++) {
-          let r = -1;
-          let low = 0;
-          for (const c of rt.list) {
-            const th = levelThresholds(c)[j];
-            low = th[th.length - 1][0];
-            const y = power * rt.rate.get(c);
-            for (const [rk, req] of th) {
-              if (req <= y) {
-                if (rk > r) r = rk;
-                break;
-              }
-            }
-          }
-          if (r < 0) r = low;
+          const r = ranks[j] < 0 ? last[j][last[j].length - 1][0] : ranks[j];
           sc += oppLevels[j][1] * scoreOf(eventPoints(pb, rate, pay.points.get(r) || 0), eventItems(pay.items.get(r) || 0, ib, rate), r);
         }
         return { sc };
@@ -2220,15 +2248,22 @@
         if (e.all) return e.row;
         for (const j of only || snaps.keys()) {
           if (!Number.isNaN(e.row[j])) continue;
-          const sup = pairOf(v, j, g, prof);
           let x = 0;
-          if (sup) for (const ci of idx) x += sup[ci];
-          e.row[j] = sup ? x / idx.length : 0;
+          if (gkSup && !randomSong) {
+            const entry = supportEntry(v, j, prof);
+            const b = regularPair(v, j);
+            for (const ci of idx) x += pairGainAt(entry, b, g, ci);
+          } else {
+            const sup = pairOf(v, j, g, prof);
+            if (sup) for (const ci of idx) x += sup[ci];
+          }
+          e.row[j] = x / idx.length;
         }
         if (!only) e.all = true;
         return e.row;
       });
     };
+    const pairGainAt = (e, b, g, i) => (e ? (g ? boostedGain(e, g, i) : e.all[i]) : 0) + (b ? b[i] : 0);
     const effectiveG = (members, G, idx, w) => supportMeans(members, idx).map((row, i) => row.map((x, j) => G[i][j] + w * x));
     const pickPower = (G, pick) => {
       let g = 0;
@@ -2240,6 +2275,16 @@
     const pairSum = (members, pick, idx, prof = null, d = prof ? jw.delta(prof, members) : null, g = boostOf(members)) => {
       const out = new Float64Array(idx.length);
       for (let p = pick; p; p = p.prev) {
+        // Private rooms can try hundreds of JUST profiles per lineup. Apply
+        // boosts only at the requested indices instead of retaining a full
+        // chart vector for every (member, snap, boost, window) combination.
+        if (gkSup && !randomSong) {
+          const v = members[p.i];
+          const e = supportEntry(v, p.j, prof);
+          const b = regularPair(v, p.j);
+          for (let k = 0; k < idx.length; k++) out[k] += pairGainAt(e, b, g, idx[k]);
+          continue;
+        }
         const sup = pairOf(members[p.i], p.j, g, prof);
         if (sup) for (let c = 0; c < idx.length; c++) out[c] += sup[idx[c]];
       }
@@ -2257,18 +2302,23 @@
     // beats in all of them is never better; it is dropped when that other also has more power or comes first, the ties
     // evaluate keeps. With Just windows the DP keeps a front per profile, ~490 states per set on the user's roster, of
     // which this keeps ~33.
-    const pairFront = (states, G, order, px) => {
+    const pairFront = (states, G, order, px, basePower) => {
       const g = boostOf(order);
       const ds = new Map(); // profile -> what it gives the members on px's charts (as jw.delta)
-      const L = states.map((st, n) => {
+      const L = [];
+      for (let n = 0; n < states.length; n++) {
+        const st = states[n], p = pickPower(G, st.pick);
+        if (px.need && basePower + p < px.minPower) continue;
         const x = pairSum(order, st.pick, px.idx, st.prof, null, g);
         if (st.prof) {
           if (!ds.has(st.prof)) ds.set(st.prof, Float64Array.from(px.idx, (i) => jw.deltaAt(st.prof, order, i)));
           const d = ds.get(st.prof);
           for (let c = 0; c < x.length; c++) x[c] += d[c];
         }
-        return { st, n, p: pickPower(G, st.pick), x };
-      });
+        if (px.need && !px.list.some((c, i) =>
+          (basePower + p) * (c.perPower + (x[i] + px.skill[i])) * shares(c).max >= px.need[i])) continue;
+        L.push({ st, n, p, x });
+      }
       L.sort((a, b) => b.p - a.p || a.n - b.n);
       const kept = [];
       for (const a of L) {
@@ -2420,7 +2470,7 @@
       const jd = onJust ? justDP(order, Xm ? xAt : null, Xm ? loHi(X, xAt(jw.top(allCand, 5))) : null, play) : null;
       let best = null;
       const states = assignments(order, Gd, X, jd, px ? px.idx : [ci], () => px ? (bf.f + s.g) / (px.rate * px.idx.length) : 1);
-      for (const { st, p, x } of px && jd ? pairFront(states, G, order, px) : states.map((st) => ({ st }))) {
+      for (const { st, p, x } of px && jd ? pairFront(states, G, order, px, bf.f) : states.map((st) => ({ st }))) {
         const power = bf.f + (px ? (p !== undefined ? p : pickPower(G, st.pick)) : st.power);
         const pb = s.pt + st.pt;
         const ib = s.it + st.it;
@@ -2579,9 +2629,8 @@
     // at its own boost profile (`setBound`), `maxSkill` at the largest. `snapRates(c, g)` gives member view -> rates per
     // snap on chart c in a deck of boost profile g.
     function skillRates(list) {
-      // Per-song points queries visit few members of each boost profile too. Public-room mean searches still
-      // benefit from eager rows; keep that path while avoiding unused whole-roster bounds in individual searches.
-      const lazyBounds = scoreMode || !randomSong;
+      // A boost profile usually needs only the rows of the lineups that
+      // generated it. Avoid retaining the entire roster for each profile.
       const listIdx = list.map((c) => chartIdx.get(c));
       const skillOf = new Map();
       if (sw) {
@@ -2628,17 +2677,6 @@
       const boundsAt = (g) => {
         const gk = profileKey(g);
         if (!boundAt.has(gk)) {
-          if (!lazyBounds) {
-            const out = new Map();
-            for (const v of allCand) {
-              const a = Float64Array.from(skillOf.get(v) || new Float64Array(list.length));
-              const best = bestPairOf(v, g);
-              for (let i = 0; i < a.length; i++) a[i] += best[listIdx[i]];
-              out.set(v, a);
-            }
-            boundAt.set(gk, out);
-            return out;
-          }
           const byV = new Map();
           const out = { get(v) {
             if (!byV.has(v)) {
@@ -2655,10 +2693,10 @@
       };
       const bounds = pairX ? boundsAt(gMax) : skillOf;
       const wk = windowBounds(list, listIdx);
-      const anySkill = pairX && lazyBounds ? true : bounds.size > 0 || !!wk;
+      const anySkill = pairX || bounds.size > 0 || !!wk;
       const maxSkill = new Float64Array(list.length);
       if (anySkill) {
-        const all = pairX && lazyBounds ? allCand.map((v) => bounds.get(v)) : [...bounds.values()];
+        const all = pairX ? allCand.map((v) => bounds.get(v)) : [...bounds.values()];
         for (let i = 0; i < list.length; i++) {
           const top = all.map((a) => a[i]).sort((a, b) => b - a);
           for (let k = 0; k < 5 && k < top.length; k++) maxSkill[i] += top[k];
@@ -2683,7 +2721,9 @@
       const setBound = !pairX ? (vs) => raised(skillOf, vs, null) : scoreMode
         ? (vs, g = boostOf(vs), coarse = false) => raised(boundsAt(g), vs, g, coarse)
         : (vs) => {
-            const g = boostOf(vs);
+            // Use maxSkill's boost ceiling for initial screening. In the
+            // shared-team search canReachWithPairs checks the real boost.
+            const g = oppLevels && !perMinute && (!randomSong || (!great && !restrict)) ? gMax : boostOf(vs);
             return raised(boundsAt(g), vs, g);
           };
       return { anySkill, maxSkill, setSkill: sum(skillOf), setBound, snapRates, profileKey, wk };
@@ -3470,6 +3510,74 @@
       // With imperfect play, a small conversion estimate can tip a threshold. Give replay
       // a second snap assignment for the leading group without displacing another member set.
       const compareSnaps = input.compareSnapAlternative && great?.hasPairs;
+      // A room's payoff is monotone in the score on each chart. Tighten
+      // the independent power and rate bounds with ONE distinct assignment
+      // for both terms. For any k > 0, P*R <= (k*P + R)^2/(4*k).
+      // As in roomCanEnter, a deck with n JUST snaps is bounded by the
+      // strongest n windows. Different charts may still use different snaps.
+      const weights = oppLevels && pairPts && !great && !restrict
+        ? Array.from({ length: 5 }, () => new Float64Array(snaps.length)) : null;
+      const remaining = new Float64Array(nSongs + 1);
+      const fullRows = new WeakSet();
+      const fullRow = (v, g, prof) => {
+        const row = pairRow(v, g, prof);
+        if (!fullRows.has(row)) {
+          for (let j = 0; j < row.length; j++) if (row[j] === undefined) pairOf(v, j, g, prof);
+          fullRows.add(row);
+        }
+        return row;
+      };
+      function canReachWithPairs(vs, G, power, skill, bound, kept, vals, th) {
+        const gv = boostOf(vs);
+        const low = vs.map((v) => fullRow(v, gv, null));
+        const win = sk.wk && vs.map((v) => jw.winRow(v));
+        for (const ld of kept) {
+          // Use the existing cheap bound for songs not yet refined. Keep a
+          // margin for the different order of the suffix sums.
+          for (let s = nSongs - 1; s >= 0; s--) {
+            const so = songList[s];
+            remaining[s] = remaining[s + 1] + oppUb(so, bound, ld.f[so.g] + power, vals);
+          }
+          let total = 0;
+          for (let s = 0; s < nSongs; s++) {
+            if (total + remaining[s] < slack(th)) break;
+            const so = songList[s];
+            const f = ld.f[so.g];
+            let best = 0;
+            // Try higher difficulties first. Crossing no room threshold
+            // cannot improve the bound. The final chart order is unchanged.
+            for (let i = so.idx.length - 1; i >= 0; i--) {
+              const ci = so.idx[i], c = so.list[i];
+              const rate = c.perPower + bound[ci];
+              const k = rate / (f + power);
+              if (!(k > 0 && Number.isFinite(k))) return true;
+              const share = so.maxShares[i];
+              const independent = (f + power) * rate * share;
+              if (independent <= best || so.room.at(independent * (1 + 1e-9)) === so.room.at(best)) continue;
+              const wk = win && jw.isJust[ci] ? sk.wk : null;
+              let linear = -Infinity;
+              for (let n = 0; n <= (wk ? wk.K : 0); n++) {
+                let z = k * f + c.perPower + skill[ci] + (n ? wk.dp[n][ci] : 0);
+                for (let t = 0; t < 5; t++) {
+                  if (n) z += wk.ds(vs[t], n)[ci];
+                  const row = weights[t], x = low[t], y = n ? fullRow(vs[t], gv, wk.prof[n]) : x;
+                  for (let j = 0; j < row.length; j++) {
+                    row[j] = k * G[t][j] + Math.max(0, x[j] ? x[j][ci] : 0, y[j] ? y[j][ci] : 0);
+                  }
+                }
+                if (wk && z + assignmentBoundK(weights, snaps.length, win, n) <= linear) continue;
+                const gain = wk ? bestAssignmentK(weights, snaps.length, win, n) : bestAssignment(weights, snaps.length);
+                linear = Math.max(linear, z + gain);
+              }
+              best = Math.max(best, Math.min(independent, linear * linear / (4 * k) * share));
+            }
+            // Leave room for the exact scoring path's summation order at a rank boundary.
+            total += so.room.payoff(best + Math.abs(best) * 1e-9, vals, true);
+          }
+          if (total >= th) return true;
+        }
+        return false;
+      }
       // The exact best deck of set s (sum of the payoff over the songs), or null when its own bound misses `th`.
       function exact(s, th) {
         evaluated++;
@@ -3515,6 +3623,34 @@
         const geq = (a, b) => a.f.every((x, g) => x >= b.f[g]);
         const kept = leads.filter((a, i) => !leads.some((b, j) => j !== i && geq(b, a) && (j < i || !geq(a, b))));
         const G = vs.map((v) => Gm.get(v));
+        // A public-room formation keeps the same leader, power contribution
+        // and bonuses on every song. First allow every pairing its optimistic
+        // skill rates, but require the power and bonuses to be attainable
+        // together with distinct snaps. No window profiles are needed for
+        // this bound. Keep the original assignment walk for all survivors.
+        let reaches = null;
+        if (oppLevels && pairPts && th > -Infinity) {
+          const byItem = new Map();
+          reaches = (power, point, item, rates = bound) => {
+            let vals = byItem.get(item);
+            if (!vals) {
+              vals = values(pt + point, it + item);
+              if (!maxSnapPoint) byItem.set(item, vals);
+            }
+            for (const ld of kept) {
+              let sum = 0;
+              for (const so of songList) sum += oppUb(so, rates, ld.f[so.g] + power, vals);
+              if (sum >= th) return true;
+            }
+            return false;
+          };
+          const power = bestAssignment(G, snaps.length);
+          if (!reaches(power, maxSnapPoint, maxSnapItem)) return null;
+          if ((maxSnapPoint || maxSnapItem) && !snapStates(G, snapPoint, snapItem, snaps.length, null, snapSlotCache)
+            .some((st) => reaches(st.power, st.pt, st.it))) return null;
+          if (weights && !canReachWithPairs(vs, G, power, skill, bound, kept,
+            values(pt + maxSnapPoint, it + maxSnapItem), th)) return null;
+        }
         let best = null;
         let alternative = null;
         const retain = (sum, st, ld, pb, ib, x, T) => {
@@ -3536,6 +3672,32 @@
           if (st.prof && !dOf.has(st.prof)) dOf.set(st.prof, jw.delta(st.prof, vs));
           return pairSum(vs, st.pick, allIdx, st.prof, st.prof ? dOf.get(st.prof) : null, gv);
         };
+        if (jd && reaches && weights) {
+          // Once window snaps are placed, their gains and the member rates
+          // are fixed. Only free slots can still receive their best pairing.
+          const cap = vs.map((v) => bestPairOf(v, gv, sk.wk.prof[sk.wk.K]));
+          const byMask = [];
+          jd.reaches = (a, mask, tail) => {
+            let base = byMask[mask];
+            if (!base) {
+              base = byMask[mask] = skill.slice();
+              for (let i = 0; i < 5; i++) if (!(mask & (1 << i))) {
+                for (let c = 0; c < base.length; c++) base[c] += cap[i][c];
+              }
+            }
+            const rates = pairsAt(a);
+            for (let c = 0; c < rates.length; c++) {
+              rates[c] += base[c];
+              rates[c] += Math.abs(chartList[c].perPower + rates[c]) * 1e-9;
+            }
+            // The remaining options run from highest power to highest
+            // item bonus. If even both maxima together miss the floor,
+            // avoid scoring each trade-off over the entire song list.
+            if (tail.length > 1 && !reaches(a.power + tail[0].power, 0, a.it + tail[tail.length - 1].it, rates)) return false;
+            for (const b of tail) if (reaches(a.power + b.power, 0, a.it + b.it, rates)) return true;
+            return false;
+          };
+        }
         for (const st of assignments(vs, G, X, jd, allIdx, () => 1 / allIdx.length, true)) {
           const pb = pt + st.pt;
           const ib = it + st.it;
@@ -3737,8 +3899,24 @@
     }
 
     const visitOrder = groupList.map((_, i) => i).sort((a, b) => firstOf.get(groupList[a].musicKey) - firstOf.get(groupList[b].musicKey) || a - b);
+    // Small groups establish a floor cheaply and hand songs to the replay
+    // helpers early. The merge below still uses the original group order.
+    if (oppLevels && input.compareSongs && !input.songsOnly) {
+      visitOrder.sort((a, b) => groupList[a].charts.length - groupList[b].charts.length);
+    }
     const foundBy = groupList.map(() => []);
     const songsBy = groupList.map(() => []);
+    let overallFloor = -Infinity;
+    // Pruning above needs every eligible chart. Once it is complete, each
+    // private-room points search only reads JUST rates in its music group.
+    // Release profile-dependent tables together, keeping global chart indices.
+    const scopedWindows = jw.on && !scoreMode && !randomSong && groupList.length > 1;
+    const focusWindows = (list) => {
+      jw = justWindows(list);
+      supAt.clear();
+      pairCache.clear();
+      combinedPairs.clear();
+    };
     let lastMusic = null;
     let bMax = null;
     for (const gi of visitOrder) {
@@ -3747,6 +3925,7 @@
       lastMusic = group.musicKey;
       const music = group.music;
       const gc = group.charts;
+      if (scopedWindows) focusWindows(gc);
       const groupSkills = skillRates(gc);
       const { anySkill, maxSkill, setSkill, setBound, snapRates, profileKey, wk } = groupSkills;
       // The score objective with pair rates plays one chart per group: a pairing's rate is one number. Points with
@@ -3817,6 +3996,49 @@
       // Score mode bounds a set by its own skills (and each member's best snap pairing) on T's charts (choose's
       // arithmetic at the power bound).
       const gcIndex = new Map(gc.map((c, i) => [c, i]));
+      // Before constructing every JUST assignment, bound the achievable
+      // score with distinct snaps. For any scale k > 0,
+      // power * rate <= (k * power + rate)^2 / (4k). At a fixed window
+      // count the right side needs only a linear assignment. Use the same
+      // strongest window and boost profiles as the group bounds.
+      const roomWeights = oppLevels && pairPoints && !perMinute && gMax
+        ? Array.from({ length: 5 }, () => new Float64Array(snaps.length)) : null;
+      const roomCanEnter = (so, bf, t, floor) => {
+        if (!roomWeights || floor === -Infinity) return true;
+        const { px, bound } = t;
+        const power = bf.f + so.g;
+        px.need = px.list.map((c) => {
+          const target = roomTarget(c, so, floor);
+          return target === Infinity ? Infinity : slack(target);
+        });
+        px.minPower = Math.min(...px.list.map((c, i) => px.need[i] / bound.rate.get(c)));
+        for (let i = 0; i < px.list.length; i++) {
+          const c = px.list[i], need = px.need[i];
+          if (power * bound.rate.get(c) < need) continue;
+          const share = shares(c).max;
+          const scale = bound.rate.get(c) / (share * power);
+          if (!(scale > 0 && Number.isFinite(scale))) return true;
+          const ci = gcIndex.get(c);
+          const windows = wk && jw.isJust[px.idx[i]] ? wk : null;
+          const win = windows && so.vs.map((v) => jw.winRow(v));
+          const low = snapRates(c, gMax);
+          for (let k = 0; k <= (windows ? windows.K : 0); k++) {
+            const high = k ? snapRates(c, gMax, windows.prof[k]) : low;
+            let z = scale * bf.f + c.perPower + px.skill[i] + (k ? windows.dp[k][ci] : 0);
+            for (let slot = 0; slot < 5; slot++) {
+              const v = so.vs[slot], row = roomWeights[slot];
+              const g = Gm.get(v), x = low.get(v), y = high.get(v);
+              if (k) z += windows.ds(v, k)[ci];
+              for (let j = 0; j < row.length; j++) row[j] = scale * g[j] + Math.max(0, x[j], y[j]);
+            }
+            const required = Math.sqrt(4 * scale * need / share);
+            if (win && z + assignmentBoundK(roomWeights, snaps.length, win, k) < required) continue;
+            const gain = win ? bestAssignmentK(roomWeights, snaps.length, win, k) : bestAssignment(roomWeights, snaps.length);
+            if (z + gain >= required) return true;
+          }
+        }
+        return false;
+      };
       const balancedRows = new Map(); // boost profile -> balance k -> member -> max_j(k*G + X)
       const balancedPairs = new Map(); // profile -> member -> non-dominated [G, max(0, X)] pairs on this chart
       const balanceStep = gc[0].perPower * 1e-7;
@@ -3918,28 +4140,47 @@
       const floorOf = (s, x) => (kOf && x > -Infinity ? x / kOf(s) : x);
 
       const groupFound = [];
-      let kth = -Infinity;
+      // Each full group already supplies searchK distinct member sets.
+      // Later groups need only match that score for the overall list. Keep
+      // equal scores for power and stable ties. A single-song group also
+      // supplies its song list, so it still starts without a floor.
+      const multiSong = gc.some((c) => c.musicId !== gc[0].musicId);
+      let kth = oppLevels && multiSong ? overallFloor : -Infinity;
       // walkScore visits a set only when its own bound (ubOf) reaches the threshold.
       // Saved decks consume only songCandidates. Single-song groups still share their walk with the song below.
-      const skipOverall = input.songsOnly && input.compareSongs && gc.some((c) => c.musicId !== gc[0].musicId);
-      if (!skipOverall) walk(rt, bMax, powBound, ubK, () => (groupFound.length >= searchK ? kth : -Infinity), (s) => {
+      const skipOverall = input.songsOnly && input.compareSongs && multiSong;
+      if (!skipOverall) walk(rt, bMax, powBound, ubK, () => kth, (s) => {
         const so = setOf(s);
         const bf = bestF(s);
         const t = anySkill || stochastic ? tables(so.vs) : { bound: rt, mean: null };
         if (!scoreMode && groupFound.length >= searchK && !canEnter(so, bf, t.bound, gc, boundSkill(so.vs), groupFound[searchK - 1])) return;
+        if (!roomCanEnter(so, bf, t, kth)) return;
         const d = evaluate(so, bf, t.mean || t.bound, music, Xm, t.px, floorOf(s, groupFound.length >= searchK ? slack(kth) : -Infinity));
         if (!d) return;
         groupFound.push(d);
         groupFound.sort((a, b) => b.score - a.score || b.power - a.power);
         if (groupFound.length > searchK) groupFound.length = searchK;
-        if (groupFound.length >= searchK) kth = groupFound[searchK - 1].score;
+        if (groupFound.length >= searchK) kth = Math.max(kth, groupFound[searchK - 1].score);
       }, refineK, kc, initial);
+      if (oppLevels && groupFound.length >= searchK) overallFloor = Math.max(overallFloor, kth);
       if (!input.songsOnly || !input.compareSongs) foundBy[gi].push(...groupFound);
 
       // Song comparison: the best deck of every song of the group, from the same leader terms. The set with the
       // highest bound gives a floor; only sets whose bound reaches it can beat it.
       if (input.compareSongs) {
         const bySong = new Map();
+        const keepSong = (best) => {
+          songsBy[gi].push(...best);
+          // A private room finishes all difficulties of a song together.
+          // Let idle helpers start the replays. The final list and its tie
+          // order are still computed below, after restoring global windows.
+          if (input.onSongCandidates) {
+            // With no local JUST ranges, alternate charts may still need
+            // global window metadata. Queue only the original chart then.
+            const ready = scopedWindows && !jw.on ? best : best.map(withChartCandidates);
+            input.onSongCandidates(ready, bt ? gekisouOut(bt) : null);
+          }
+        };
         gc.forEach((c, i) => {
           if (!bySong.has(c.musicId)) bySong.set(c.musicId, []);
           bySong.get(c.musicId).push(i);
@@ -3947,7 +4188,7 @@
         for (const idx of bySong.values()) {
           // A group of one song (the score objective with pair rates: one chart per group): the group's walk found it.
           if (bySong.size === 1 && groupFound.length) {
-            songsBy[gi].push(...groupFound.slice(0, songTopK));
+            keepSong(groupFound.slice(0, songTopK));
             continue;
           }
           const list = idx.map((i) => gc[i]);
@@ -3972,16 +4213,19 @@
               if (!canEnter(so, bf, ti.bound, list, sk && pick(sk), best[best.length - 1])) return;
             }
             const th = threshold();
+            if (!roomCanEnter(so, bf, ti, th)) return;
             const d = evaluate(so, bf, ti.mean || ti.bound, music, Xm, ti.px, floorOf(s, slack(th)));
             if (!d) return;
             best.push(d);
             best.sort((a, b) => b.score - a.score || b.power - a.power);
             if (best.length > songTopK) best.length = songTopK;
           }, null, kc);
-          songsBy[gi].push(...best);
+          keepSong(best);
         }
       }
     }
+    // Finalists can request alternate difficulties in any group.
+    if (scopedWindows) focusWindows(chartList);
     const found = foundBy.flat();
     const songs = songsBy.flat();
     found.sort((a, b) => b.score - a.score || b.power - a.power);

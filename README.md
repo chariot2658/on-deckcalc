@@ -326,6 +326,49 @@ node test/compare-support.js .speed/previous/engine.js # 與本機先前版本�
 GitHub Actions 的[資料檢查](.github/workflows/data-check.yml)在推送到 master、PR 和手動執行時，分開跑 `--offline` 和 `--data --extended`。資料還在更新時，離線測試照常執行。
 每小時另查一次程式、masterdata 和 music-data 的版本。已測過的組合就跳過，資料更新後重測。music-data 還沒追上最新台服 masterdata 時會等最多 6 小時（`test/ci-wait.js`），手動執行時可以勾選「照測」。完整效能量測在本機執行。
 
+### 跨活動與跨模式效能回歸
+
+在 `deckcalc/` 執行。先備妥台服主資料、music-data 和回放。改程式前後用同一台電腦依序量測，避免同時跑其他測試。
+
+```sh
+node test/performance.js --list
+node test/performance.js --smoke
+node test/performance.js --matrix --out=.speed/matrix-before.json
+node test/performance.js --matrix --compare=.speed/matrix-before.json --out=.speed/matrix-after.json
+node test/performance.js --runs=3 --out=.speed/before.json
+node test/performance.js --runs=3 --compare=.speed/before.json --out=.speed/after.json
+# 只追蹤換活動時的單人普通 Live
+node test/performance.js --cases=e8-solo,e9-solo --out=.speed/solo.json
+```
+
+| 情境 | 玩法 | 搜尋範圍 |
+|---|---|---|
+| e8-solo、e9-solo | 同卡池、10 LB、單人普通 Live 活動點數 | 快速，全部歌曲 |
+| e2-solo | 單人普通 Live 活動點數 | 標準，全部歌曲 |
+| e8-try、e9-challenge | 試煉樂曲、挑戰 Live | 快速，活動指定曲 |
+| e8-score | 單人最高分數 | 精確，指定一首 |
+| e8-saved、e9-pick | 公開房預存、私人房選曲，活動點數 | 快速，全部歌曲與指定兩首 |
+| e2-saved-score、e2-pick-score | 公開房最高分數、私人房最高分數斷兩次 combo | 快速，四首與一首 |
+
+上述 10 組預設用台服同步檔，缺檔時用 `presets/my-roster.json`。可加 `--roster=檔案` 固定卡池與玩家設定，或加 `--all` 將成員與快照換成全卡滿級。固定選歌時間為 2026-12-19 12:30 UTC，最高 Lv27，使用 6 個輔助 Worker。每組另開 Node 程序，從 Worker 收到請求開始計時，排除讀檔、網路與頁面繪製。普通 Live 活動點數依活動規則先估每點 CP 的價值，再用相同 Worker 算主結果。每次都重送相同請求，核對完整輸出與快取狀態。
+
+`--matrix` 另測「模式 × 優先 × 遊玩方式」。跨活動共 19 種有效組合。多人再按預存隊伍、一隊打全部、自己選拆開，跳過再按自動、手動 SS 拆開，共 30 項。最高分數不提供跳過和一隊打全部，挑戰與試煉的最高分數固定單人，激奏舞台固定多人衝分。詳見[各項耗時與測試範圍](docs/performance-matrix.md)。
+
+- 預設使用內建卡池、快速、HARD。第 9 期一般 Live 測固定 6 首，自動跳過會搜尋全部可用歌曲的紀錄隊，手動跳過不搜尋譜面。挑戰 Live 和第 8 期試煉使用各自的指定曲。激奏舞台依當天聯賽 1 的規則限制歌曲與卡池。
+- `node test/performance.js --matrix --list` 列出所有參數。可用 `--cases=normal-items-random,normal-items-saved` 挑項目，或加 `--roster=presets/browser-roster-hk-tw-mo.json` 改用同步卡池。卡池加大後，公開房可能需要數分鐘。
+- 自動跳過重算時重用紀錄隊，手動跳過每次直接計算加成隊，兩者都核對前後結果。報告的曲數在自動跳過時指搜尋紀錄的曲數，手動跳過為 0。
+
+報告中的 `times` 以毫秒記錄首次總耗時（`total`）、CP 試算（`cp`）、主計算（`main`）、各階段及重算（`repeat`）。`work` 記錄搜尋次數、枚舉組數、精算組數（`evaluated`）、回放任務數（`replays`）、預存隊伍模擬局數（`runs`）與曲數。多次量測各欄取中位數，預設一次。
+
+私人房全曲搜尋可以一邊找隊伍、一邊回放已選好的歌曲。`main.search` 包含這段重疊時間，`main.rewards` 只計搜尋結束後等待回放及結算的時間。`replays` 仍計入提前完成且最終採用的任務。比較速度時請看 `total`。
+
+- `--compare` 要求情境、Node 版本、輸入、主資料與曲庫版本相同。每組分開比較，完整結果雜湊改變、任一工作量增加超過 10%，或任一耗時同時增加超過 25% 和 500 ms，都會以非零狀態結束。資料更新時要用新資料重跑修改前的版本。若只有時間超標，先排除背景負載並重測。
+- `--smoke` 已加入 `--data --extended`。使用內建卡池、HARD、2 個輔助 Worker 和少量歌曲。CI 比對曲數、快取與工作量，精算組數、回放任務或模擬局數增加超過 25% 會失敗。每組限時兩分鐘。若遊戲資料或公式更新，先核對差異再更新 `test/performance.js` 的基準。
+- 第 9 期全曲壓力測試分為公開房預存 `e9-saved-all` 和私人房選曲 `e9-pick-all`。執行 `node test/performance.js --cases=e9-saved-all,e9-pick-all --out=.speed/rooms.json`，也可以只選一項。兩者都用同步卡池、五人房、對手不確定、JUST 率 50%、快速模式，包含 CP 試算。每 250 ms 取樣整個程序的常駐記憶體，含輔助 Worker，超過 3,500 MB 就停止。報告中的 `peakMB` 是多次量測的最高取樣值，較基準增加超過 25% 會判定失敗。
+- 若某組失敗，其他組仍會執行，`--out` 保留失敗紀錄。含失敗的報告不能作為基準。
+
+### 計算核心與檔案
+
 計算核心的公開入口是 `engine.js`。Node 直接使用 `require("./engine.js")`。瀏覽器與兩個 Worker 依序先載入
 `core/power.js`（主資料與綜合力）、`core/gekisou.js`（激奏技能、判定與排名）、`core/accuracy.js`（準度）、
 `search/assignment.js`（快照分配）、

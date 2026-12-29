@@ -98,14 +98,15 @@ for (let t = 0; t < 60; t++) {
   });
   assert.deepEqual(summary(actual), summary(front), "all and only non-dominated assignments remain");
 }
-// Check the exact representative for each tied (power, x) pair. At most
+// Check the exact representative for tied power and rate or item bonus. At most
 // five columns means no column can be pruned by five better substitutes.
 // Enumerate complete placements, first by final mask, then without using
 // the last snap, then by ascending prior mask. No partial fronts or DP.
-for (let t = 0; t < 40; t++) {
+for (const items of [false, true]) for (let t = 0; t < 40; t++) {
   const n = 5, zero = Array(n).fill(0);
   const G = matrix(n, () => t ? rand(4) : 1);
-  const X = matrix(n, () => t ? rand(5) - 1 : 1);
+  const bonuses = items ? zero.map(() => t ? rand(4) : 1) : zero;
+  const X = items ? Array(5).fill(bonuses) : matrix(n, () => t ? rand(5) - 1 : 1);
   const special = zero.map((_, j) => t % 3 === 1 && (j === 0 || j === 4));
   const allowed = matrix(n, (i, j) => !special[j] || rand(2));
   const fixed = t % 3 === 1 ? { special, required: special, allowed } : null;
@@ -126,10 +127,11 @@ for (let t = 0; t < 40; t++) {
   all.sort((a, b) => b[0] - a[0] || b[1] - a[1]);
   const expected = [];
   for (const a of all) if (!expected.length || a[1] > expected.at(-1)[1]) expected.push(a);
-  const actual = snapStates(G, zero, zero, n, X, null, null, fixed).map((st) => {
+  const actual = snapStates(G, zero, bonuses, n, items ? null : X, null, null, fixed).map((st) => {
     let path = "";
     for (let p = st.pick; p; p = p.prev) path += String(p.i) + p.j;
-    return [st.power, st.x, path];
+    assert.equal(items ? st.x : st.it, 0);
+    return [st.power, items ? st.it : st.x, path];
   });
   assert.deepEqual(actual, expected, "stable picks at ties, case " + t);
 }
@@ -147,6 +149,34 @@ for (let t = 0; t < 40; t++) {
   assert.equal(bestAssignmentK(weights, 8, mk, 1, fixed), 20);
   assert.ok(assignmentBoundK(weights, 8, mk, 1, fixed) >= 20);
 }
+// The unrestricted public-room path maintains fronts incrementally. A
+// restriction with no marked columns runs the general layer-by-layer DP
+// with exactly the same choices. Compare list order AND pick chains, not
+// just the best value. Make some window profiles reachable in many ways.
+for (let t = 0; t < 50; t++) {
+  const n = 6 + rand(8);
+  const G = matrix(n, () => t ? rand(6) : 1);
+  const X = matrix(n, () => t ? (rand(6) - 2) / 7 : 1);
+  const zero = Array(n).fill(0);
+  const items = zero.map(() => t % 5 ? rand(4) : 0);
+  const windows = matrix(n, (_, j) => j < 3 ? rand(3) : 0);
+  const profiles = Array.from({ length: 7 }, (_, k) => ({ key: String(k) }));
+  const rows = profiles.map(() => matrix(n, () => (rand(6) - 2) / 7));
+  const jd = t % 3 === 1 ? null : {
+    wins: (i, j) => windows[i][j],
+    add: (p, w) => profiles[(p ? Number(p.key) : 0) + w],
+    Xof: (p) => rows[Number(p.key)],
+  };
+  const run = (profile, fixed) => snapStates(G, zero, items, n, X, null, profile, fixed);
+  const original = run(jd, { required: zero, special: zero });
+  assert.deepEqual(run(jd), original, "public-room fronts and ties");
+  if (jd) {
+    const keep = (a) => a.prof && Number(a.prof.key) % 2 === 1;
+    assert.deepEqual(run({ ...jd, reaches: keep }), original.filter(keep), "whole profiles only");
+    assert.deepEqual(run({ ...jd, reaches: () => false }), []);
+  }
+}
+
 // A required conversion snap may also be a JUST window. The fast two-phase
 // path must not keep the higher-power state that skipped it.
 {

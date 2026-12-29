@@ -43,7 +43,19 @@
       }
       return sum;
     }
-    return { at, payoff };
+    // First score at which the weighted room payoff can reach a candidate.
+    // Check all steps so this does not rely on rewards increasing with rank.
+    function minimum(values, floor) {
+      if (floor <= 0) return 0;
+      for (let i = 0; i < cuts.length; i++) {
+        const row = ranks[i + 1];
+        let sum = 0;
+        for (let j = 0; j < row.length; j++) if (row[j] >= 0) sum += levels[j][1] * values[row[j]];
+        if (sum >= floor) return cuts[i];
+      }
+      return Infinity;
+    }
+    return { at, payoff, minimum };
   }
 
   // For each pairing, sum positive rates by song group, with the total in the last entry.

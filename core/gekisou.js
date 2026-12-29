@@ -149,8 +149,10 @@
    * (justTimeline; the part of the score difference outside the ranges at the ranges' mean, weighted by their
    * difference), and the per-Just stacks count the Justs as they come (justRanges' fourth entry: justSegments).
    * `only` (a Set of scoreIds, or null): the charts to compute.
+   * `baseRates` (optional): the same battle and rank without a profile. The
+   * internal search uses read-only .get views for the inner skill maps then.
    */
-  function battleRates(battle, rank, justRate, prof = null, only = null) {
+  function battleRates(battle, rank, justRate, prof = null, only = null, baseRates = null) {
     const ranks = Array.isArray(rank) ? rank.map((x) => Math.min(5, Math.max(1, Math.round(x)))) : null;
     const r = ranks ? null : Math.min(5, Math.max(1, Math.round(rank || 1)));
     const pctOf = (row) => (ranks ? ranks.reduce((a, x) => a + row[x - 1], 0) / ranks.length : row[r - 1]);
@@ -229,20 +231,33 @@
       });
       // The Just play's increments at the rank (what the per-Just stacks scale).
       const atJust = (a) => ({ tail: a.tail / P, ranges: a.ranges.map(([y], i) => (y * (1 + p[i][1] / 100)) / P) });
-      const g = new Map();
-      for (const [shape, a] of b.apt) g.set(shape, at(a));
-      apt.set(sid, g);
-      const gs = new Map();
-      const gj = new Map();
-      for (const [key, a] of b.aptSupport || []) {
+      const support = (a) => {
         const x = at(a);
-        gs.set(key, x.tail + x.ranges.reduce((s, y) => s + y, 0));
-        gj.set(key, atJust(a));
+        return x.tail + x.ranges.reduce((s, y) => s + y, 0);
+      };
+      // A public-room search can use hundreds of window profiles across
+      // hundreds of charts. The search already caches final member and
+      // pairing rates. Project just the requested skills here and share
+      // the Just-play increments, which depend on rank but not the windows.
+      if (baseRates) {
+        apt.set(sid, { get(key) { const a = b.apt.get(key); return a && at(a); } });
+        aptSupport.set(sid, { get(key) { const a = b.aptSupport?.get(key); return a && support(a); } });
+        aptSupportJust.set(sid, baseRates.aptSupportJust.get(sid));
+      } else {
+        const g = new Map();
+        for (const [shape, a] of b.apt) g.set(shape, at(a));
+        apt.set(sid, g);
+        const gs = new Map();
+        const gj = new Map();
+        for (const [key, a] of b.aptSupport || []) {
+          gs.set(key, support(a));
+          gj.set(key, atJust(a));
+        }
+        aptSupport.set(sid, gs);
+        aptSupportJust.set(sid, gj);
       }
-      aptSupport.set(sid, gs);
-      aptSupportJust.set(sid, gj);
       // The lower levels' increments are many and few decks hold them: levelIncrement converts them when asked.
-      if (b.aptLevels) levelRates.set(sid, { at, atJust });
+      if (b.aptLevels) levelRates.set(sid, { at, atJust, transient: !!baseRates });
       if (b.justRanges) justRanges.set(sid, b.justRanges.map(([J, n], i) => [J, n, js[i], segs ? segs[i] : null]));
     }
     return { rank: r, ranks, justRate: j, prof, perPower, weights, apt, aptSupport, aptSupportJust, justRanges, levelRates, memo: new Map() };
@@ -259,6 +274,7 @@
     const raw = b && b.aptLevels && b.aptLevels.get(key);
     const f = raw && bt.levelRates && bt.levelRates.get(scoreId);
     if (!f) return null;
+    if (f.transient) return just ? f.atJust(raw) : f.at(raw);
     const k = (just ? "lvJust|" : "lv|") + scoreId + "|" + key;
     if (!bt.memo.has(k)) bt.memo.set(k, just ? f.atJust(raw) : f.at(raw));
     return bt.memo.get(k);

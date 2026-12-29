@@ -24,10 +24,10 @@
     return top;
   }
 
-  // Flat score searches only need the nondominated pairs (power, x). Keep each
+  // Keep nondominated (power, x) pairs for score or item bonuses. Keep each
   // mask sorted by decreasing power and increasing x. Insert a state directly,
   // so dominated placements need neither a state nor a pick node.
-  function scoreStates(G, X, columns, ok, fixed, states) {
+  function pairStates(G, X, columns, ok, fixed, states) {
     for (const j of columns) {
       let slots = 0;
       for (let i = 0; i < 5; i++) if (ok[i][j]) slots |= 1 << i;
@@ -147,11 +147,15 @@
       if (list.length < 2) return list;
       // With no skill dimension or point bonuses only (power, items) remain. Stable sort keeps the first tie.
       if (!X && noPoints) {
-        if (flat) {
-          let best = list[0];
-          for (const st of list) if (st.power > best.power) best = st;
-          return [best];
+        // Most partial JUST assignments in a profile have the same
+        // bonus. Skip sorting whenever one state wins on both axes.
+        let best = list[0], maxItem = best.it;
+        for (let i = 1; i < list.length; i++) {
+          const st = list[i];
+          if (st.it > maxItem) maxItem = st.it;
+          if (st.power > best.power || (st.power === best.power && st.it > best.it)) best = st;
         }
+        if (best.it === maxItem) return [best];
         list.sort((a, b) => b.power - a.power || b.it - a.it);
         const out = [];
         for (const st of list) if (!out.length || st.it > out[out.length - 1].it) out.push(st);
@@ -211,12 +215,120 @@
       }
       return next.map((b, mask) => (required || b.length > states[mask].length ? front(b) : b));
     };
+    // Item bonuses are independent of the slot. Use the same two-axis
+    // frontier as score searches for all non-window snaps.
+    function itemStates() {
+      const states = pairStates(G, Array(5).fill(snapItem), rest, slotOk, fixed, empty());
+      for (const row of states) for (const st of row) {
+        st.it = st.x;
+        st.x = 0;
+      }
+      return states;
+    }
     if (jd && jd.value && X && jd.hiOf && flat && winAny.length) return twoPhase();
     if (jd && !X && winAny.length) return shared();
-    if (flat && X && !winAny.length) return front1([].concat(...scoreStates(G, X, rest, slotOk, fixed, empty())));
+    if (!X && noPoints && !winAny.length) return front1([].concat(...itemStates()));
+    if (flat && X && !winAny.length) return front1([].concat(...pairStates(G, X, rest, slotOk, fixed, empty())));
+    if (X && !jd?.value && noPoints && !fixed) return roomStates();
     let states = empty();
     for (const j of useful) states = step(states, j);
     return front([].concat(...states));
+
+    // In a public room the window snaps come first. No subsequent column
+    // can change a profile. Bound each prefix with the attainable power
+    // and item bonuses on its remaining slots (ignoring pair rates here,
+    // since reaches already gives every chart its optimistic rate).
+    function liveProfiles(states) {
+      const tail = itemStates();
+      const live = new Set();
+      for (let mask = 0; mask < 32; mask++) {
+        const free = 31 ^ mask;
+        const options = [];
+        for (let m = free; ; m = (m - 1) & free) {
+          options.push(...tail[m]);
+          if (!m) break;
+        }
+        const best = front1(options);
+        for (const a of states[mask]) {
+          if (live.has(a.prof)) continue;
+          if (jd.reaches(a, mask, best)) live.add(a.prof);
+        }
+      }
+      // Drop whole profiles only. The original ordering and dominance
+      // comparisons within every surviving profile are unchanged.
+      return live;
+    }
+
+    // Each profile has its own Pareto front after the last window snap.
+    // Keep them separate instead of regrouping and sorting all the states
+    // on every column. Map insertion order is the first encounter order in
+    // step. As in pairStates, visit destination masks downwards (so sources
+    // still belong to the previous column) and source masks upwards.
+    function roomStates() {
+      let states = empty();
+      for (const j of winAny) states = step(states, j);
+      const live = winAny.length && jd.reaches ? liveProfiles(states) : null;
+      if (live && !live.size) return [];
+      const rows = new Map();
+      const byMask = states.map((list) => {
+        const by = new Map();
+        for (const st of list) {
+          const prof = st.prof;
+          if (live && !live.has(prof)) continue;
+          if (!rows.has(prof)) rows.set(prof, prof ? jd.Xof(prof, rest) : X);
+          if (!by.has(prof)) by.set(prof, []);
+          by.get(prof).push(st);
+        }
+        return by;
+      });
+      for (const j of rest) {
+        let slots = 0;
+        for (let i = 0; i < 5; i++) if (slotOk[i][j]) slots |= 1 << i;
+        for (let mask = 31; mask > 0; mask--) {
+          const dst = byMask[mask];
+          let bits = mask & slots;
+          while (bits) {
+            const i = 31 - Math.clz32(bits);
+            const bit = 1 << i;
+            bits ^= bit;
+            for (const [prof, src] of byMask[mask ^ bit]) {
+              let list = dst.get(prof);
+              if (!list) dst.set(prof, list = []);
+              const gain = rows.get(prof)[i][j];
+              for (const st of src) {
+                const power = st.power + G[i][j], it = st.it + snapItem[j], x = st.x + gain;
+                insert(list, power, it, x, st, i, j);
+              }
+            }
+          }
+        }
+      }
+      const all = [];
+      for (const by of byMask) for (const list of by.values()) all.push(...list);
+      return front(all);
+    }
+
+    // Descending (power, item, gain), keeping the first exact tie. Only
+    // states before the insertion point can dominate the new state.
+    function insert(list, power, it, x, st, i, j) {
+      let p = 0;
+      while (p < list.length) {
+        const a = list[p];
+        if (a.power < power || (a.power === power && a.it < it)) break;
+        if (a.it >= it && a.x >= x) return;
+        if (a.power === power && a.it === it) break;
+        p++;
+      }
+      let n = p;
+      for (let k = p; k < list.length; k++) {
+        const a = list[k];
+        if (a.it > it || a.x > x) list[n++] = a;
+      }
+      list.length = n;
+      const next = { pt: 0, it, x, power, prof: st.prof, pick: { i, j, prev: st.pick } };
+      if (p === n) list.push(next);
+      else list.splice(p, 0, next);
+    }
 
     // Without pair rates in the DP (points) the other snaps add the same at every profile, so their DP runs once, from
     // the empty deck: per free-slot mask the front over its subsets completes each window state. Placing them on each
@@ -225,8 +337,8 @@
     function shared() {
       let s1 = empty();
       for (const j of winAny) s1 = step(s1, j);
-      let s2 = empty();
-      for (const j of useful.slice(winAny.length)) s2 = step(s2, j);
+      let s2 = noPoints ? itemStates() : empty();
+      if (!noPoints) for (const j of rest) s2 = step(s2, j);
       const sub = [];
       for (let F = 0; F < 32; F++) {
         const list = [];
@@ -399,7 +511,7 @@
         const Xp = gr.prof ? jd.Xof(gr.prof) : X;
         if (gr.prof && gr.items.every(([st, mask]) => boundAt(gr.prof, st, mask, Xp) < best)) continue;
         const ok = slotOks(Xp, null, null, (i, j) => jd.anyWin[j], jd.slotCache);
-        const s2 = scoreStates(G, Xp, rest, ok, fixed, empty());
+        const s2 = pairStates(G, Xp, rest, ok, fixed, empty());
         // Per free-slot mask, the front of the states on any of its subsets.
         const sub = new Map();
         const subOf = (mask) => {
