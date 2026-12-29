@@ -51,6 +51,15 @@ assert.ok(justBonus(10000203, 106) > justBonus(10000203, 107));
 assert.ok(justBonus(10002703, 107) > justBonus(10002703, 106));
 assert.strictEqual(justBonus(10005403, 106), justBonus(10005403, 107));
 
+const battle = E.battleFromMusicData(md);
+for (const [sid, match, other] of [[10000203, 106, 107], [10002703, 107, 106]]) {
+  const chart = battle.byScore.get(sid);
+  assert.ok(chart.aptSupport.has(battle.supportShapes.get(match + ":5") + ":0"));
+  if (chart.aptLevels) assert.ok(chart.aptLevels.has(battle.supportShapes.get(match + ":1") + ":0"));
+  assert.strictEqual(E.gekisouSupportJustStack(m, match, 1, 0, sid).value, 300);
+  assert.strictEqual(E.gekisouSupportJustStack(m, other, 1, 0, sid).value, 100);
+}
+
 // IMG_0044: [member, snap, snap rank], leader in slot 2; skill levels 1.
 const team = [[32, 56, 1], [59, 63, 1], [60, 60, 3], [11, 37, 1], [39, 61, 3]];
 const scoreId = 10005403;

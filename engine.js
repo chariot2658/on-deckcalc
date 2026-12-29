@@ -1643,15 +1643,17 @@
     return acc;
   }
 
+  function songBandHolds(m, c, scoreId) {
+    const bands = m.bandsByScore.get(scoreId) || [];
+    return c._conditionTargetIDs.some((id) => bands.includes(m.skillTargets.get(id)._bandID)) === c._isPositive;
+  }
+
   /** Whether member `v` meets the member conditions (5000) and, given a score, song conditions (4013) of snap skill row `e`. */
   function snapRowHolds(m, v, e, scoreId) {
     for (const cs of e._skillConditionGroup > 0 ? m.conditionSets.get(e._skillConditionGroup) || [] : []) {
       for (const cid of cs._conditionIds) {
         const c = m.skillConditions.get(cid);
-        if (c && c._conditionType === 4013 && scoreId != null) {
-          const bands = m.bandsByScore.get(scoreId) || [];
-          if (c._conditionTargetIDs.some((id) => bands.includes(m.skillTargets.get(id)._bandID)) !== c._isPositive) return false;
-        }
+        if (c && c._conditionType === 4013 && scoreId != null && !songBandHolds(m, c, scoreId)) return false;
         if (c && c._conditionType === 5000 && matchesAny(v, targetsOf(m, c._conditionTargetIDs)) !== c._isPositive) return false;
       }
     }
@@ -5351,9 +5353,11 @@
       byScore: new Map(),
     };
     if (!out.power) return out;
+    const supportIds = new Set();
     for (const sh of (dk.gekisouAptitude && dk.gekisouAptitude.shapes) || []) {
       const to = sh.source === "member" ? out.shapes : sh.source === "support" ? out.supportShapes : null;
       if (!to) continue;
+      if (sh.source === "support") supportIds.add(sh.id);
       for (const s of sh.skills) to.set(s.id + ":" + s.level, sh.id);
       // What Simulate.measureBattleChart plays for the shape: its first skill, at the level measured.
       if (sh.skills.length) out.shapeList.push({ id: sh.id, source: sh.source, mission: sh.mission, skill: [sh.skills[0].id, sh.skills[0].level] });
@@ -5365,6 +5369,7 @@
     if (lv) {
       lv.shapes.forEach((sh, k) => {
         const to = sh.source === "member" ? out.shapes : sh.source === "support" ? out.supportShapes : null;
+        if (sh.source === "support") supportIds.add(base + k);
         if (to) for (const [id, level] of sh.skills) if (!to.has(id + ":" + level)) to.set(id + ":" + level, base + k);
       });
     }
@@ -5389,14 +5394,15 @@
         const apt = new Map();
         const aptSupport = new Map();
         for (const v of (d.gekisouAptitude && d.gekisouAptitude.variants) || []) {
-          if (v.bandMatch === null || v.bandMatch === undefined) apt.set(v.shape, inc(v));
+          // A song-band support skill has no member condition. Its single variant uses match 0.
+          if (!supportIds.has(v.shape)) apt.set(v.shape, inc(v));
           else aptSupport.set(v.shape + ":" + (v.bandMatch ? 1 : 0), inc(v));
         }
         // Keyed as apt (member) and aptSupport ("shape:match") are.
         const rowsLv = lv && lv.charts[c.scoreId];
         const aptLevels = rowsLv ? new Map() : null;
         for (const [shape, match, tail, tailPerfect, a, aP, b, bP, x, xP] of rowsLv || []) {
-          aptLevels.set(match < 0 ? base + shape : base + shape + ":" + match, { tail, tailPerfect, ranges: [[a, aP], [b, bP], [x, xP]] });
+          aptLevels.set(supportIds.has(base + shape) ? base + shape + ":" + (match > 0 ? 1 : 0) : base + shape, { tail, tailPerfect, ranges: [[a, aP], [b, bP], [x, xP]] });
         }
         if (d.gekisouAptitude) {
           withApt++;
@@ -5663,7 +5669,7 @@
    * effect row of `id` at `level` for a member that is (`match` 1) or is not a target of its member condition, as
    * {value, cap, per (Justs per step), steps (most steps)}; null for any other skill.
    */
-  function gekisouSupportJustStack(m, id, level, match) {
+  function gekisouSupportJustStack(m, id, level, match, scoreId) {
     const rows = m.gekisouSupportSkillEffects.get(id + ":" + level) || [];
     let out = null;
     for (const e of rows) {
@@ -5671,14 +5677,15 @@
       const perJust = cum && cum._skillCumulativeConditionType === 1000 &&
         (cum._conditionTargetIDs || []).some((t) => m.skillTargets.get(t) && m.skillTargets.get(t)._judgement === 6);
       if (e._skillEffectType !== 2001 || !perJust || !(e._maxEffectValue > 0)) return null;
-      let positive = null; // the row's member condition: whether it asks for a target (true) or a non-target (false)
+      let holds = true;
       for (const cs of m.conditionSets.get(e._skillConditionGroup) || []) {
         for (const cid of cs._conditionIds) {
           const c = m.skillConditions.get(cid);
-          if (c && c._conditionType === 5000) positive = !!c._isPositive;
+          if (c && c._conditionType === 5000 && !!c._isPositive !== !!match) holds = false;
+          if (c && c._conditionType === 4013 && !songBandHolds(m, c, scoreId)) holds = false;
         }
       }
-      if (positive === null || positive === !!match) {
+      if (holds) {
         out = { value: e._effectValue, cap: e._maxEffectValue, per: (cum._conditionValues && cum._conditionValues[0]) || 1, steps: cum._maxCumulativeCount || Infinity };
       }
     }
@@ -5752,7 +5759,7 @@
       // A lower level's own increment when gekisou-levels.json measured it on the chart (then no ratio or factor).
       const ownShape = level < top ? battle.supportShapes.get(id + ":" + level) : undefined;
       const ownKey = ownShape !== undefined ? ownShape + ":" + match : null;
-      const stack = gekisouSupportJustStack(m, id, Math.min(level, top), match);
+      const stack = gekisouSupportJustStack(m, id, Math.min(level, top), match, scoreId);
       const gj = stack && bt.aptSupportJust && bt.aptSupportJust.get(scoreId);
       if (gj) {
         const own = ownKey && levelIncrement(battle, bt, scoreId, ownKey, true);
@@ -5762,7 +5769,7 @@
         const k = scoreId + "|" + id + ":" + level + ":" + match;
         if (!bt.memo.has(k)) {
           // The stack the measured increments were played with: the level's own, or the top level's.
-          const st1 = gekisouSupportJustStack(m, id, own ? level : top, match);
+          const st1 = gekisouSupportJustStack(m, id, own ? level : top, match, scoreId);
           let x = 0;
           let x1 = 0;
           a.ranges.forEach((y, i) => {
