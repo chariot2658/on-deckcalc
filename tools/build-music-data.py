@@ -8,7 +8,7 @@ exporter (nnnotes.musicdata.export, with all its checks) with the inputs it coul
     fevers of all 372 charts published on 2026-10-30, exactly;
   - the deck model: the `ournotes-deck chart-stats` command instead of the Python extension, the same Rust code at the
     commit deck-model.json names, built with deck-model-tolerance.patch (the check that stopped nnnotes' builds) and
-    deck-gekisou-levels.patch (below);
+    deck-gekisou-levels.patch (below) and deck-song-band.patch (song-band skill conditions);
   - a song's BGM length: its last note + 1 s. Only the replay's clock reads it: 192 cases of decks, charts and Gekisou
     on/off scored the same as with the real length.
 
@@ -49,6 +49,10 @@ args = ap.parse_args()
 
 sys.path.insert(0, args.nnnotes)
 from nnnotes import deckdata, musicdata  # noqa: E402
+
+# Include song bands for condition 4013 in both chart-stats and the published replay deck.
+deckdata.TABLES = tuple((name, (*cols, "_bandIDs") if name == "MasterLiveMusic" else cols)
+                        for name, cols in deckdata.TABLES)
 
 MODEL = json.loads(args.model.read_text(encoding="utf-8"))
 ORIGINAL = args.charts / "intl" / "original"

@@ -26,7 +26,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - name: 資料版本
         id: inputs
@@ -77,10 +77,30 @@ jobs:
           FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
         run: node deckcalc/test/ci-wait.js
 
-      - name: 下載模擬器（replay）
+      # A PR that fixes a broken site build cannot rely on the previous deployment's skill measurements.
+      - uses: actions/setup-python@v7
+        if: steps.wait.outputs.rebuild == 'true'
+        with:
+          python-version: "3.12"
+      - name: 固定的工具版本
+        if: steps.wait.outputs.rebuild == 'true'
+        run: cat deckcalc/tools/build-pins.env >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        if: steps.wait.outputs.rebuild == 'true'
+        with:
+          repository: StarMoe-org/nnnotes
+          ref: ${{ env.NNNOTES_COMMIT }}
+          path: nnnotes
+      - name: 準備 music-data 和模擬器（replay）
         id: replay
         if: steps.seen.outputs.cache-hit != 'true' && steps.wait.outputs.wait != 'true'
-        run: node deckcalc/test/fetch-replay.js
+        run: |
+          if [[ "${{ steps.wait.outputs.rebuild }}" == "true" ]]; then
+            pip install 'numpy>=2.0' 'pycryptodome>=3.20'
+            python -I deckcalc/tools/build-local.py --jobs "$(nproc)"
+          else
+            node deckcalc/test/fetch-replay.js
+          fi
       # Every test runs even when an earlier one failed.
       - name: power.test.js（綜合力）
         if: ${{ !cancelled() && steps.replay.conclusion == 'success' }}

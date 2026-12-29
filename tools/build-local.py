@@ -28,7 +28,7 @@ ROOT = SITE.parent
 BUILD = ROOT / "data" / "build"
 DECK_URL = "https://github.com/empty-sekai/ournotes-deck.git"
 # Applied to ournotes-deck in this order (tools/build-music-data.py says why).
-PATCHES = ("deck-model-tolerance.patch", "deck-gekisou-levels.patch")
+PATCHES = ("deck-model-tolerance.patch", "deck-gekisou-levels.patch", "deck-song-band.patch")
 
 
 def remove(path):
