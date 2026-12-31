@@ -104,7 +104,7 @@
 | 資料 | 來源 | 更新時機 |
 |---|---|---|
 | masterdata（活動、卡片、加成、評級門檻…） | [StarMoe-org/moenotes-masterdata](https://github.com/StarMoe-org/moenotes-masterdata) | 每次開啟時檢查版本，有新版就重新下載 |
-| 譜面的「每點綜合力分數」、演出技能權重與激奏資料 | 本站部署時建的 `music-data.json` | 每天一次，或按「更新資料」 |
+| 譜面的「每點綜合力分數」、演出技能權重與激奏資料 | 本站部署時建的 `music-data.json` | 每天一次，載入時若發現舊版 replay 已下架會自動更新。已開啟的頁面可按「更新資料」 |
 | 整場模擬的 WASM 引擎與數值表（約 2 MB） | `music-data.json` 指向的 replay 資料（本站部署時建的） | 第一次模擬時下載，版本變了才重新下載 |
 | 整場模擬用的譜面（約 6 MB） | [haneoka.org](https://haneoka.org) 公開的國際服譜面檔（現行版，用 SHA-256 核對和建置時相同），瀏覽器直接下載，用 `charts.js` 轉換 | 同上 |
 | 卡面縮圖 | assets.bdon.moe | 瀏覽器快取 |

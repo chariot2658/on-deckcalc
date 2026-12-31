@@ -6,7 +6,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const offline = new Set([
-  "assignment", "budget", "comparison", "helper-pool", "import-session",
+  "assignment", "budget", "comparison", "helper-pool", "import-session", "music-cache",
   "performance", "roster-import", "schedule", "score-bounds", "sets", "trial-ui", "worker-cache",
 ].map((name) => name + ".test.js"));
 

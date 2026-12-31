@@ -898,6 +898,7 @@
       const hit = cache && (await cache.match(url));
       if (hit) return hit;
       const res = await fetch(url, { credentials: "omit" });
+      if (res.status === 404) throw new Error("找不到這版模擬資料（HTTP 404），請按「更新資料」後重新計算");
       if (!res.ok) throw new Error(url + ": HTTP " + res.status);
       if (cache) await cache.put(url, res.clone());
       return res;
