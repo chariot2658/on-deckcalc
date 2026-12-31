@@ -1,5 +1,6 @@
 __pycache__/
 .speed/
+.playwright-cli/
 presets/browser-roster*.json
 presets/browser-roster*.json.tmp
 music-data/

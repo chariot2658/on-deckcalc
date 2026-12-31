@@ -69,6 +69,20 @@ async function main() {
   assert.equal(a.rankName, "B");
   assert.equal(normal.songs[0].score, a.score);
 
+  // The worker must keep per-position skill weights on init. A share applied after
+  // replay must match the deck-specific search estimate, including conversions.
+  const accuracy = { perfectRate: 0.9, breaks: 1 };
+  const adjusted = await run({
+    mode: "normal", boosts: 3, musicIds: [100054], accuracy,
+    members: [32, 59, 60, 11, 39].map((id) => ({ id, level: 1 })),
+    snaps: [26, 31, 37, 42, 49].map((id) => ({ id, level: 1, rank: 5 })),
+  }, 1);
+  const d = adjusted.results[0];
+  assert.ok(d.greatScale > 1 && d.greatScore > 0);
+  assert.equal(d.accuracy, E.accuracyFactor(master, d.chart.scoreId, accuracy) * d.greatScale);
+  const pay = E.rewardModel({ master, mode: "normal", event: master.events.get(1), accuracy, boosts: 3 }, d.chart);
+  assert.equal(d.expectedPoints, pay(d.sim.scores, d.pointBonus, d.itemBonus, d.greatScale).points);
+
   // A missing replay cannot leave raw estimates competing with already-settled results.
   const partial = await run({ mode: "normal", boosts: 3, musicIds: [100009, 100001] }, 1, {
     missing: true, session: { ...replay, template: (id, ...args) => {
@@ -112,6 +126,9 @@ async function main() {
   assert.ok(publicRoom.random && publicRoom.replayedRewards);
   assert.equal(publicRoom.results[0].rankName, "C");
   assert.equal(publicRoom.results[0].points, 412);
+  for (const key of ["expectedPoints", "expectedItems", "expectedCp"]) {
+    assert.equal(publicRoom.results[0][key], publicRoom.songs[0][key], "public-room comparisons retain unrounded " + key);
+  }
   assert.equal(publicRoom.songs[0].sim.scores.length, 5);
   console.log("worker: solo, challenge, private and public multiplayer replay before reward ranking OK");
 }
