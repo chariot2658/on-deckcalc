@@ -42,6 +42,27 @@ const event = m.events.get(1);
 // Every live skill row of the master data has a music-data kind.
 for (const e of m.t.MasterLiveSkillEffect) assert.ok(E.skillKindOf(sw.kinds, e), "no kind for live skill effect " + e._id);
 
+// The native chart build must pick the matching JUST bonus, and the same base bonus
+// for both skills on a third band's song. Look up the shapes by skill, not by build order.
+const justBonus = (sid, skill) => {
+  const shape = md.deck.gekisouAptitude.shapes.find((s) => s.source === "support" && s.skills.some((k) => k.id === skill));
+  const chart = md.songs.flatMap((s) => s.charts).find((c) => c.scoreId === sid);
+  const variant = chart.deck.gekisouAptitude.variants.find((v) => v.shape === shape.id);
+  return variant.ranges.reduce((sum, r) => sum + r.rangeScore[0], 0);
+};
+assert.ok(justBonus(10000203, 106) > justBonus(10000203, 107));
+assert.ok(justBonus(10002703, 107) > justBonus(10002703, 106));
+assert.strictEqual(justBonus(10005403, 106), justBonus(10005403, 107));
+
+const battle = E.battleFromMusicData(md);
+for (const [sid, match, other] of [[10000203, 106, 107], [10002703, 107, 106]]) {
+  const chart = battle.byScore.get(sid);
+  assert.ok(chart.aptSupport.has(battle.supportShapes.get(match + ":5") + ":0"));
+  if (chart.aptLevels) assert.ok(chart.aptLevels.has(battle.supportShapes.get(match + ":1") + ":0"));
+  assert.strictEqual(E.gekisouSupportJustStack(m, match, 1, 0, sid).value, 300);
+  assert.strictEqual(E.gekisouSupportJustStack(m, other, 1, 0, sid).value, 100);
+}
+
 // IMG_0044: [member, snap, snap rank], leader in slot 2; skill levels 1.
 const team = [[32, 56, 1], [59, 63, 1], [60, 60, 3], [11, 37, 1], [39, 61, 3]];
 const scoreId = 10005403;
@@ -59,6 +80,20 @@ console.log("no skills", base, "expected with live skills", est);
     const members = team.map(([id]) => ({ id, skillLevel: 1 }));
     const snaps = team.map(([, id, rank]) => ({ id, rank }));
     const t0 = Date.now();
+    // Condition 4013 follows the song, even with identical performers. Level 1 extends
+    // by 3.5 seconds on the target band and 1.75 on other songs.
+    for (const [sid, match, other] of [[10000203, 78, 79], [10002703, 79, 78]]) {
+      const rate = (id) => E.roughSnapRate(m, [views[0]], [{ supportSkills: [[id, 1]] }], sid, sw);
+      assert.ok(rate(other) > 0);
+      assert.strictEqual(rate(match), 2 * rate(other));
+      const play = S.chartRunner(session, sid, null);
+      const score = (id) => {
+        const perf = S.performers(m, members, []);
+        for (const p of perf) p.supportSkills = [[id, 1]];
+        return play(power, perf, [0, 1, 2, 3, 4], 0);
+      };
+      assert.ok(score(match) > score(other), "song-band extension on " + sid);
+    }
     const full = S.orderScores(session, scoreId, power, S.performers(m, members, snaps));
     const ms = Date.now() - t0;
     const noSnap = S.orderScores(session, scoreId, power, S.performers(m, members, snaps.map(() => null)));

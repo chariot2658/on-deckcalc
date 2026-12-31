@@ -1,0 +1,39 @@
+diff --git a/crates/ournotes-sim/src/chartstats/aptitude.rs b/crates/ournotes-sim/src/chartstats/aptitude.rs
+index 9cf645d..7af8b4d 100644
+--- a/crates/ournotes-sim/src/chartstats/aptitude.rs
++++ b/crates/ournotes-sim/src/chartstats/aptitude.rs
+@@ -378,4 +378,17 @@ pub fn shapes_at(master: &Master, lower_levels: bool) -> Vec<Shape> {
+ /// A master with the synthetic host Gekisou skills (missions 1 to 4, no effects).
+-fn with_hosts(master: &Master) -> Result<Master, Error> {
++fn with_hosts(master: &Master, score_id: i64) -> Result<Master, Error> {
+     let mut m = master.clone();
++    // Resolve song-band conditions only on the chart's host copy. Keep the original shape metadata.
++    let (music_id, _) = super::song_of_score(master, score_id)?;
++    let bands = &master.live_music(music_id).unwrap().band_ids;
++    for c in m.skill_conditions.iter_mut().filter(|c| c.condition_type == 4013) {
++        let mut hit = false;
++        for &id in &c.condition_target_ids {
++            let target = master.skill_target(id).ok_or_else(|| Error::Master(format!("unknown skill target {id}")))?;
++            hit |= bands.contains(&target.band_id);
++        }
++        // Factory treats 8000 as false and negates it for a negative condition.
++        c.condition_type = 8000;
++        c.is_positive ^= hit;
++    }
+     for mission in 1..=4 {
+@@ -504,4 +517,4 @@ pub(super) fn chart_aptitude(
+ ) -> Result<ChartAptitude, Error> {
+-    let master = with_hosts(live.master)?;
+-    let measure = with_hosts(live.measure)?;
++    let master = with_hosts(live.master, inp.score_id)?;
++    let measure = with_hosts(live.measure, inp.score_id)?;
+     let mut eval = Evaluator::new(live, &master)?;
+diff --git a/crates/ournotes-sim/src/master.rs b/crates/ournotes-sim/src/master.rs
+index 79af591..42b70b3 100644
+--- a/crates/ournotes-sim/src/master.rs
++++ b/crates/ournotes-sim/src/master.rs
+@@ -455,2 +455,4 @@ row!(
+     LiveMusicRow {
++        #[serde(default, deserialize_with = "null_vec")]
++        band_ids: Vec<i64> = "_bandIDs",
+         id: i64 = "_id",
