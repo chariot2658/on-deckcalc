@@ -324,7 +324,7 @@ node test/compare-support.js .speed/previous/engine.js # 與本機先前版本�
 ```
 
 GitHub Actions 的[資料檢查](.github/workflows/data-check.yml)在推送到 master、PR 和手動執行時，分開跑 `--offline` 和 `--data --extended`。資料還在更新時，離線測試照常執行。
-每小時另查一次程式、masterdata 和 music-data 的版本。已測過的組合就跳過，資料更新後重測。music-data 還沒追上最新台服 masterdata 時會等最多 6 小時（`test/ci-wait.js`），手動執行時可以勾選「照測」。完整效能量測在本機執行。
+每小時另查一次程式、masterdata 和 music-data 的版本。已測過的組合就跳過，資料更新後重測。music-data 還沒追上最新台服 masterdata 時，PR 會自行重建資料再測，不發布網站。其他執行會等最多 6 小時（`test/ci-wait.js`），手動執行時可以勾選「照測」。完整效能量測在本機執行。
 
 ### 跨活動與跨模式效能回歸
 
