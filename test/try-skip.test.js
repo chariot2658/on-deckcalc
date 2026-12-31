@@ -483,8 +483,8 @@ workerAutoSkip().catch((err) => {
       assert.ok(res.deckChart && res.deckChart.estimate.max > 0, `${goal} deck built on a chart with an estimate`);
       assert.strictEqual(res.charts[0].scoreId, res.deckChart.scoreId, `${goal} deck built on the best chart`);
     }
-    // Only snaps that do something for the goal (FULL COMBO: #75 alone); the other slots stay free.
-    assert.ok(res.topSnaps.length === (goal === "fc" ? 1 : 5), `${goal} topSnaps: ${res.topSnaps.length}`);
+    // Only snaps that do something for the goal (FULL COMBO: #75 and #99); the other slots stay free.
+    assert.ok(res.topSnaps.length === (goal === "fc" ? 2 : 5), `${goal} topSnaps: ${res.topSnaps.length}`);
     assert.ok(res.topSnaps.every((x) => res.slots.some((sl) => sl.snap && sl.snap.id === x.id)), `${goal} topSnaps are the deck's`);
     assert.ok(res.charts.length > 0, `${goal} charts present`);
     const known = res.charts.filter((c) => c.primary != null);
@@ -533,8 +533,9 @@ workerAutoSkip().catch((err) => {
   assert.ok(s66Judge && s66Judge.effects[0].includes("GREAT・GOOD 轉 PERFECT") && s66Judge.effects[0].includes("非同團僅 GREAT"), `snap #66 judge GOOD+GREAT: ${s66Judge && s66Judge.effects}`);
 
   const fcRes = E.trialHelper({ master: m, goal: "fc", battle, chartNotes, lengths, now });
-  assert.strictEqual(fcRes.coreSnapCount, 1, "fc goal has #75 as sole core COMBO支援 snap");
-  assert.strictEqual(fcRes.topSnaps[0].id, 75);
+  assert.strictEqual(fcRes.coreSnapCount, 2, "fc goal has two COMBO支援 snaps");
+  assert.deepStrictEqual(fcRes.topSnaps.map((s) => s.id), [75, 99]);
+  assert.ok(fcRes.slots.some((sl) => sl.snap?.id === 99 && sl.bandMatched && sl.member.bandId === 3));
   assert.ok(fcRes.topSnaps[0].effects[0].includes("BAD・MISS 轉 GOOD") && fcRes.topSnaps[0].effects[0].includes("不斷 COMBO") && (fcRes.topSnaps[0].effects[0].match(/（/g) || []).length <= 1, `snap #75 fc desc: ${fcRes.topSnaps[0].effects}`);
   const fc75Slot = fcRes.slots.find((sl) => sl.snap && sl.snap.id === 75);
   assert.ok(fc75Slot && fc75Slot.bandMatched && fc75Slot.member && fc75Slot.member.bandId === 1, "snap #75 auto-paired with MyGO!!!!! member");
@@ -543,11 +544,11 @@ workerAutoSkip().catch((err) => {
   const lifeRes = E.trialHelper({ master: m, goal: "life", battle, chartNotes, lengths, now });
   assert.ok(lifeRes.slots.filter((sl) => sl.snap).every((sl) => sl.bandMatched), "LIFE: every snap band-matched");
   assert.ok(lifeRes.slots.some((sl) => sl.snap && sl.snap.id === 75), "LIFE: #75 (BAD・MISS → GOOD costs no LIFE)");
-  // Heals go up to twice the LIFE: 1000 LIFE of headroom over a 1000 mission, and #75 band-matched at rank 5 saves 12.
-  assert.strictEqual(lifeRes.snapSummary.conv, 12);
-  assert.strictEqual(lifeRes.snapSummary.tolerable, 10 + 12, `LIFE tolerable: ${JSON.stringify(lifeRes.snapSummary)}`);
+  // Heals go up to twice the LIFE: 1000 LIFE of headroom over a 1000 mission, and #75 and #99 each save 12 at rank 5.
+  assert.strictEqual(lifeRes.snapSummary.conv, 24);
+  assert.strictEqual(lifeRes.snapSummary.tolerable, 10 + 24, `LIFE tolerable: ${JSON.stringify(lifeRes.snapSummary)}`);
   const life200 = E.trialHelper({ master: m, goal: "life", count: 200, battle, chartNotes, lengths, now });
-  assert.strictEqual(life200.snapSummary.tolerable, 18 + 12, "LIFE 200: (2000 − 200) / 100 MISSes + 12");
+  assert.strictEqual(life200.snapSummary.tolerable, 18 + 24, "LIFE 200: (2000 − 200) / 100 MISSes + 24");
   // Band matching: snap 60 heals 900 beside its band, 450 elsewhere.
   const s60 = lifeRes.allSnaps.find((x) => x.id === 60);
   const any = (pred) => [...m.memberCards.values()].map((c) => ({ id: c._id, characterId: c._characterID, view: E.memberView(m, { id: c._id, level: 1 }, {}) })).find(pred);
@@ -563,7 +564,7 @@ workerAutoSkip().catch((err) => {
   const judgeEst = E.trialHelper({ master: m, goal: "judge", notesJudgement: 4, perfectRate: 0.95, battle, chartNotes, lengths, now });
   const ch = judgeEst.charts.find((c) => c.estimate != null && c.judgedNotes > 500);
   assert.ok(ch && ch.estimate < ch.judgedNotes * 0.05 && ch.estimate > ch.judgedNotes * 0.05 - 5 * 8, `judge estimate: ${ch && ch.estimate}`);
-  assert.strictEqual(fcRes.snapSummary.conv, 12, "FULL COMBO: #75 band-matched saves 12 BAD/MISS");
+  assert.strictEqual(fcRes.snapSummary.conv, 24, "FULL COMBO: #75 and #99 together save 24 BAD/MISS");
 
   // Auto-fill when < 5 owned cards match + matchBandIds
   const s37Luck = luckRes.allSnaps.find((x) => x.id === 37);

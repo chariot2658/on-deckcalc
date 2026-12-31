@@ -393,7 +393,8 @@
           live += f * w[q];
           if (onlyPerfect.has(q)) perfect += f * w[q];
         }
-        const ap = ext.measured ? ext.measured(scoreId) : live * ext.seconds / 5;
+        const seconds = ext.secondsAt(scoreId);
+        const ap = ext.measured ? ext.measured(scoreId) : live * seconds / 5;
         if (!(ap > 0)) return;
         const restricted = live > 0 ? perfect / live : 0;
         const scale = ap * p[i] / (1 - 0.2 * p[i]);
@@ -402,9 +403,9 @@
           just[i].reduce((sum, r) => sum + r.w[base.id], 0) / w[base.id]) : 0;
         loss[i] = scale * 0.8 * restricted - recover * justShare;
         if (!special.length || !ranges[i].length) return;
-        if (!tails.has(ext.seconds)) tails.set(ext.seconds, []);
-        const rows = tails.get(ext.seconds);
-        if (!rows[i]) rows[i] = extensionWindows(battle.byScore.get(scoreId), ranges[i], ext.seconds, base.id, w[base.id]);
+        if (!tails.has(seconds)) tails.set(seconds, []);
+        const rows = tails.get(seconds);
+        if (!rows[i]) rows[i] = extensionWindows(battle.byScore.get(scoreId), ranges[i], seconds, base.id, w[base.id]);
         parts[i] = rows[i];
         unprotected[i] = 1 - justShare;
         upper[i] = recover;

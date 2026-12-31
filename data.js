@@ -22,20 +22,16 @@
 
   const hasCache = typeof caches !== "undefined";
 
-  async function cachedJson(cacheName, url, onProgress) {
-    if (hasCache) {
-      const cache = await caches.open(cacheName);
+  async function cachedJson(cacheName, url, refresh = false) {
+    const cache = hasCache && await caches.open(cacheName);
+    if (cache && !refresh) {
       const hit = await cache.match(url);
       if (hit) return hit.json();
-      const res = await fetch(url, { credentials: "omit" });
-      if (!res.ok) throw new Error(url + ": HTTP " + res.status);
-      await cache.put(url, res.clone());
-      if (onProgress) onProgress();
-      return res.json();
     }
-    const res = await fetch(url, { credentials: "omit" });
+    // Bypass stale Pages responses too, but keep the stable URL as the Cache API key.
+    const res = await fetch(refresh ? url + "?t=" + Date.now() : url, { credentials: "omit" });
     if (!res.ok) throw new Error(url + ": HTTP " + res.status);
-    if (onProgress) onProgress();
+    if (cache) await cache.put(url, res.clone());
     return res.json();
   }
 
@@ -84,9 +80,25 @@
       await caches.delete(cacheName);
       safeSet("deckcalc:musicDataAt", String(Date.now()));
     }
-    musicDataUrl = await chooseMusicData();
-    const md = await cachedJson(cacheName, musicDataUrl);
-    const levels = await cachedJson(cacheName, new URL("gekisou-levels.json", musicDataUrl).href).catch(() => null);
+    const url = await chooseMusicData();
+    musicDataUrl = url;
+    let md = await cachedJson(cacheName, url, force);
+    // Pages replaces the entire replay directory on deploy. Check before deriving
+    // skill weights and starting workers so they all use the same generation.
+    let refresh = force;
+    if (!force && md?.replay?.manifestUrl) {
+      const manifest = new URL(md.replay.manifestUrl, url);
+      const probe = await fetch(manifest.href, { method: "HEAD", cache: "no-store", credentials: "omit" }).catch(() => null);
+      if (probe?.status === 404) {
+        const latest = await cachedJson(cacheName, url, true).catch(() => null);
+        if (latest) {
+          md = latest;
+          refresh = true;
+          safeSet("deckcalc:musicDataAt", String(Date.now()));
+        }
+      }
+    }
+    const levels = await cachedJson(cacheName, new URL("gekisou-levels.json", url).href, refresh).catch(() => null);
     if (md && levels) md.gekisouLevels = levels;
     return md;
   }

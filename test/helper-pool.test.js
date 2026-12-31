@@ -33,7 +33,7 @@ function fixture(cores = 8) {
   const ctx = vm.createContext({ self: { navigator: { hardwareConcurrency: cores } }, Worker: Helper,
     Engine: {}, importScripts() {}, console });
   vm.runInContext(read("worker.js"), ctx);
-  return { workers, pool: ctx.helperPool(8), split: ctx.splitRateWork };
+  return { workers, pool: ctx.helperPool(8), split: ctx.splitRateWork, ctx };
 }
 const noop = () => {};
 async function checkReplayHelper() {
@@ -62,8 +62,9 @@ async function checkReplayHelper() {
   const cache = vm.runInContext("runners", helper);
   const key = cache.keys().next().value;
   cache.set(key, { invalid: true });
-  await helper.self.onmessage({ data: { type: "rewardScores", scoreId: 1, samples: 2, replay: {} } });
+  await helper.self.onmessage({ data: { type: "rewardScores", scoreId: 1, samples: 2, job: 0, replay: {} } });
   assert.equal(replies.at(-1).type, "done", replies.at(-1).message);
+  assert.equal(replies.at(-1).job, 0);
   assert.deepEqual(replies.at(-1).out.scores, [7, 7]);
   assert.equal(typeof cache.get(key), "function");
   assert.equal(loads, 1);
@@ -73,8 +74,36 @@ async function checkReplayHelper() {
   assert.match(replies.at(-1).message, /unknown/);
 }
 
+async function checkEarlyReplays() {
+  const { workers, pool, ctx } = fixture(4);
+  const cx = { key: "" };
+  const tasks = [1, 2, 3, 4, 5, 6].map((scoreId) => ({ type: "rewardScores", scoreId, power: 10 }));
+  const sim = (mean) => ({ mean, scores: [mean] });
+  const reply = (h, msg) => h.onmessage({ data: { type: "done", job: msg.job, out: sim(msg.scoreId) } });
+  const queue = pool.prefetch();
+  for (const h of workers) h.postMessage = (msg) => h.sent.push(msg);
+  for (const t of [...tasks, tasks[0]]) queue.send(ctx.replayKey(cx, t), t);
+  assert.deepEqual(workers.map((h) => h.sent.length), [2, 2, 2]);
+  workers[0].fail();
+  const retried = [];
+  for (const h of workers.slice(1)) {
+    for (const msg of h.sent.reverse()) reply(h, msg);
+    h.postMessage = (msg) => {
+      retried.push(msg.scoreId);
+      setImmediate(() => reply(h, msg));
+    };
+  }
+  // A different final power must miss even with an identical scoreId.
+  const final = [tasks[3], tasks[1], { ...tasks[4], power: 11 }, tasks[0], tasks[1]];
+  const out = await ctx.replayTasks(final, cx, null, pool, queue);
+  assert.deepEqual(Array.from(out, (s) => s.mean), [4, 2, 5, 1, 2]);
+  assert.deepEqual(retried, [4, 5, 1]);
+  pool.close();
+}
+
 async function check() {
   await checkReplayHelper();
+  await checkEarlyReplays();
   assert.equal(fixture(2).pool, null);
   const { pool, workers, split } = fixture();
   assert.equal(workers.length, 6);

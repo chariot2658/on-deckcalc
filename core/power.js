@@ -70,6 +70,8 @@
       gekisouSkills: byId(t.MasterGekisouSkill),
       gekisouSupportSkills: byId(t.MasterGekisouSupportSkill),
       musics: byId(t.MasterLiveMusic),
+      bandsByScore: new Map(t.MasterLiveMusic.flatMap((mu) =>
+        ["_easyID", "_normalID", "_hardID", "_expertID"].map((key) => [mu[key], mu._bandIDs || []]))),
       musicScores: byId(t.MasterLiveMusicScore),
       events: byId(t.MasterEvent),
       param: (k) => Number(params.get(k)),
@@ -386,11 +388,17 @@
 
   const matchesAny = (v, ts) => !!ts && ts.some((t) => isTargetMember(v, t));
 
-  /** Whether member `v` meets the member conditions (5000) of snap skill row `e`. */
-  function snapRowHolds(m, v, e) {
+  function songBandHolds(m, c, scoreId) {
+    const bands = m.bandsByScore.get(scoreId) || [];
+    return c._conditionTargetIDs.some((id) => bands.includes(m.skillTargets.get(id)._bandID)) === c._isPositive;
+  }
+
+  /** Whether member `v` meets the member conditions (5000) and, given a score, song conditions (4013) of snap skill row `e`. */
+  function snapRowHolds(m, v, e, scoreId) {
     for (const cs of e._skillConditionGroup > 0 ? m.conditionSets.get(e._skillConditionGroup) || [] : []) {
       for (const cid of cs._conditionIds) {
         const c = m.skillConditions.get(cid);
+        if (c && c._conditionType === 4013 && scoreId != null && !songBandHolds(m, c, scoreId)) return false;
         if (c && c._conditionType === 5000 && matchesAny(v, targetsOf(m, c._conditionTargetIDs)) !== c._isPositive) return false;
       }
     }
@@ -588,7 +596,7 @@
 
   return {
     BP, LEADER_SLOT, TABLES, buildMaster, memberView, snapView, plainDeck, memberLimits, snapLimit,
-    eventEffects, eventHasChallenge, eventHasTry, eventSpecialSongs, cardEventBonus, targetsOf, matchesAny, snapRowHolds,
+    eventEffects, eventHasChallenge, eventHasTry, eventSpecialSongs, cardEventBonus, targetsOf, matchesAny, snapRowHolds, songBandHolds,
     accumulate, leaderBonuses, pctOf, memberBase, slotF, slotG, deckPower, makeContext, luckGaugeOf, comboCountOf,
   };
 })());

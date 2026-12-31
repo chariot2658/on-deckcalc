@@ -62,7 +62,7 @@ self.onmessage = async (e) => {
         const out = msg.type === "orderScores"
           ? Simulate.orderScores(s, msg.scoreId, msg.power, msg.perf, g, run)
           : Simulate.rewardScores(s, msg.scoreId, msg.power, msg.perf, g, msg.samples, run);
-        self.postMessage({ type: "done", out });
+        self.postMessage({ type: "done", out, job: msg.job });
         return;
       }
       let runs = 0;

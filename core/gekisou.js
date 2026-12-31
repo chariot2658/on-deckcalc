@@ -5,7 +5,7 @@
   else root.deckGekisou = build(root.deckPowerModel);
 })(typeof self !== "undefined" ? self : this, function (power) {
   "use strict";
-  const { targetsOf, matchesAny, snapRowHolds, luckGaugeOf } = power;
+  const { targetsOf, matchesAny, snapRowHolds, songBandHolds, luckGaugeOf } = power;
 
   // ---------------------------------------------------------------------------------------------------------------
   // Multiplayer lives with Gekisou
@@ -40,9 +40,11 @@
       byScore: new Map(),
     };
     if (!out.power) return out;
+    const supportIds = new Set();
     for (const sh of (dk.gekisouAptitude && dk.gekisouAptitude.shapes) || []) {
       const to = sh.source === "member" ? out.shapes : sh.source === "support" ? out.supportShapes : null;
       if (!to) continue;
+      if (sh.source === "support") supportIds.add(sh.id);
       for (const s of sh.skills) to.set(s.id + ":" + s.level, sh.id);
       // What Simulate.measureBattleChart plays for the shape: its first skill, at the level measured.
       if (sh.skills.length) out.shapeList.push({ id: sh.id, source: sh.source, mission: sh.mission, skill: [sh.skills[0].id, sh.skills[0].level] });
@@ -54,6 +56,7 @@
     if (lv) {
       lv.shapes.forEach((sh, k) => {
         const to = sh.source === "member" ? out.shapes : sh.source === "support" ? out.supportShapes : null;
+        if (sh.source === "support") supportIds.add(base + k);
         if (to) for (const [id, level] of sh.skills) if (!to.has(id + ":" + level)) to.set(id + ":" + level, base + k);
       });
     }
@@ -78,14 +81,15 @@
         const apt = new Map();
         const aptSupport = new Map();
         for (const v of (d.gekisouAptitude && d.gekisouAptitude.variants) || []) {
-          if (v.bandMatch === null || v.bandMatch === undefined) apt.set(v.shape, inc(v));
+          // A song-band support skill has no member condition. Its single variant uses match 0.
+          if (!supportIds.has(v.shape)) apt.set(v.shape, inc(v));
           else aptSupport.set(v.shape + ":" + (v.bandMatch ? 1 : 0), inc(v));
         }
         // Keyed as apt (member) and aptSupport ("shape:match") are.
         const rowsLv = lv && lv.charts[c.scoreId];
         const aptLevels = rowsLv ? new Map() : null;
         for (const [shape, match, tail, tailPerfect, a, aP, b, bP, x, xP] of rowsLv || []) {
-          aptLevels.set(match < 0 ? base + shape : base + shape + ":" + match, { tail, tailPerfect, ranges: [[a, aP], [b, bP], [x, xP]] });
+          aptLevels.set(supportIds.has(base + shape) ? base + shape + ":" + (match > 0 ? 1 : 0) : base + shape, { tail, tailPerfect, ranges: [[a, aP], [b, bP], [x, xP]] });
         }
         if (d.gekisouAptitude) {
           withApt++;
@@ -149,8 +153,10 @@
    * (justTimeline; the part of the score difference outside the ranges at the ranges' mean, weighted by their
    * difference), and the per-Just stacks count the Justs as they come (justRanges' fourth entry: justSegments).
    * `only` (a Set of scoreIds, or null): the charts to compute.
+   * `baseRates` (optional): the same battle and rank without a profile. The
+   * internal search uses read-only .get views for the inner skill maps then.
    */
-  function battleRates(battle, rank, justRate, prof = null, only = null) {
+  function battleRates(battle, rank, justRate, prof = null, only = null, baseRates = null) {
     const ranks = Array.isArray(rank) ? rank.map((x) => Math.min(5, Math.max(1, Math.round(x)))) : null;
     const r = ranks ? null : Math.min(5, Math.max(1, Math.round(rank || 1)));
     const pctOf = (row) => (ranks ? ranks.reduce((a, x) => a + row[x - 1], 0) / ranks.length : row[r - 1]);
@@ -229,20 +235,33 @@
       });
       // The Just play's increments at the rank (what the per-Just stacks scale).
       const atJust = (a) => ({ tail: a.tail / P, ranges: a.ranges.map(([y], i) => (y * (1 + p[i][1] / 100)) / P) });
-      const g = new Map();
-      for (const [shape, a] of b.apt) g.set(shape, at(a));
-      apt.set(sid, g);
-      const gs = new Map();
-      const gj = new Map();
-      for (const [key, a] of b.aptSupport || []) {
+      const support = (a) => {
         const x = at(a);
-        gs.set(key, x.tail + x.ranges.reduce((s, y) => s + y, 0));
-        gj.set(key, atJust(a));
+        return x.tail + x.ranges.reduce((s, y) => s + y, 0);
+      };
+      // A public-room search can use hundreds of window profiles across
+      // hundreds of charts. The search already caches final member and
+      // pairing rates. Project just the requested skills here and share
+      // the Just-play increments, which depend on rank but not the windows.
+      if (baseRates) {
+        apt.set(sid, { get(key) { const a = b.apt.get(key); return a && at(a); } });
+        aptSupport.set(sid, { get(key) { const a = b.aptSupport?.get(key); return a && support(a); } });
+        aptSupportJust.set(sid, baseRates.aptSupportJust.get(sid));
+      } else {
+        const g = new Map();
+        for (const [shape, a] of b.apt) g.set(shape, at(a));
+        apt.set(sid, g);
+        const gs = new Map();
+        const gj = new Map();
+        for (const [key, a] of b.aptSupport || []) {
+          gs.set(key, support(a));
+          gj.set(key, atJust(a));
+        }
+        aptSupport.set(sid, gs);
+        aptSupportJust.set(sid, gj);
       }
-      aptSupport.set(sid, gs);
-      aptSupportJust.set(sid, gj);
       // The lower levels' increments are many and few decks hold them: levelIncrement converts them when asked.
-      if (b.aptLevels) levelRates.set(sid, { at, atJust });
+      if (b.aptLevels) levelRates.set(sid, { at, atJust, transient: !!baseRates });
       if (b.justRanges) justRanges.set(sid, b.justRanges.map(([J, n], i) => [J, n, js[i], segs ? segs[i] : null]));
     }
     return { rank: r, ranks, justRate: j, prof, perPower, weights, apt, aptSupport, aptSupportJust, justRanges, levelRates, memo: new Map() };
@@ -259,6 +278,7 @@
     const raw = b && b.aptLevels && b.aptLevels.get(key);
     const f = raw && bt.levelRates && bt.levelRates.get(scoreId);
     if (!f) return null;
+    if (f.transient) return just ? f.atJust(raw) : f.at(raw);
     const k = (just ? "lvJust|" : "lv|") + scoreId + "|" + key;
     if (!bt.memo.has(k)) bt.memo.set(k, just ? f.atJust(raw) : f.at(raw));
     return bt.memo.get(k);
@@ -353,7 +373,7 @@
    * effect row of `id` at `level` for a member that is (`match` 1) or is not a target of its member condition, as
    * {value, cap, per (Justs per step), steps (most steps)}; null for any other skill.
    */
-  function gekisouSupportJustStack(m, id, level, match) {
+  function gekisouSupportJustStack(m, id, level, match, scoreId) {
     const rows = m.gekisouSupportSkillEffects.get(id + ":" + level) || [];
     let out = null;
     for (const e of rows) {
@@ -361,14 +381,15 @@
       const perJust = cum && cum._skillCumulativeConditionType === 1000 &&
         (cum._conditionTargetIDs || []).some((t) => m.skillTargets.get(t) && m.skillTargets.get(t)._judgement === 6);
       if (e._skillEffectType !== 2001 || !perJust || !(e._maxEffectValue > 0)) return null;
-      let positive = null; // the row's member condition: whether it asks for a target (true) or a non-target (false)
+      let holds = true;
       for (const cs of m.conditionSets.get(e._skillConditionGroup) || []) {
         for (const cid of cs._conditionIds) {
           const c = m.skillConditions.get(cid);
-          if (c && c._conditionType === 5000) positive = !!c._isPositive;
+          if (c && c._conditionType === 5000 && !!c._isPositive !== !!match) holds = false;
+          if (c && c._conditionType === 4013 && !songBandHolds(m, c, scoreId)) holds = false;
         }
       }
-      if (positive === null || positive === !!match) {
+      if (holds) {
         out = { value: e._effectValue, cap: e._maxEffectValue, per: (cum._conditionValues && cum._conditionValues[0]) || 1, steps: cum._maxCumulativeCount || Infinity };
       }
     }
@@ -451,12 +472,22 @@
       if (shape === undefined || !row) continue;
       const match = gekisouSupportMatch(m, v, id, top) ? 1 : 0;
       const ownShape = level < top ? battle.supportShapes.get(id + ":" + level) : undefined;
-      const stack = gekisouSupportJustStack(m, id, Math.min(level, top), match);
+      // Song-band conditions cannot be resolved once for the whole pairing.
+      const stackAt = (lv) => {
+        const rows = m.gekisouSupportSkillEffects.get(id + ":" + lv) || [];
+        const bySong = rows.some(e => m.conditionSets.get(e._skillConditionGroup)?.some(cs =>
+          cs._conditionIds.some(cid => m.skillConditions.get(cid)?._conditionType === 4013)));
+        return bySong ? sid => gekisouSupportJustStack(m, id, lv, match, sid)
+          : gekisouSupportJustStack(m, id, lv, match);
+      };
+      const stack = stackAt(Math.min(level, top));
       out.push({
+        // JSON.stringify(plan) is the search cache key and omits functions.
+        songSkill: typeof stack === "function" ? [id, level] : undefined,
         mission: row._gekisouMissionType, kind: gekisouSupportKind(m, id), match,
         key: shape + ":" + match, ownKey: ownShape !== undefined ? ownShape + ":" + match : null,
         factor: level >= top ? 1 : gekisouSupportLevelRatio(m, id, level) ?? (levels && levels.get(id + ":" + level + ":" + match)) ?? 0,
-        stack, topStack: stack && level < top ? gekisouSupportJustStack(m, id, top, match) : stack,
+        stack, topStack: stack && level < top ? stackAt(top) : stack,
       });
     }
     return out;
@@ -465,14 +496,15 @@
   function supportGain(battle, bt, scoreId, term) {
     const g = bt.aptSupport && bt.aptSupport.get(scoreId);
     if (!g) return 0;
-    const { key, ownKey, stack } = term;
+    const { key, ownKey } = term;
+    const stack = typeof term.stack === "function" ? term.stack(scoreId) : term.stack;
     const gj = stack && bt.aptSupportJust && bt.aptSupportJust.get(scoreId);
     if (gj) {
       const own = ownKey && levelIncrement(battle, bt, scoreId, ownKey, true);
       const a = own || gj.get(key);
       const jr = bt.justRanges.get(scoreId);
       if (!a || !jr) return 0;
-      const st1 = own ? stack : term.topStack;
+      const st1 = own ? stack : typeof term.topStack === "function" ? term.topStack(scoreId) : term.topStack;
       let x = 0;
       let x1 = 0;
       for (let i = 0; i < a.ranges.length; i++) {

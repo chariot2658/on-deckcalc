@@ -6,8 +6,8 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
 const offline = new Set([
-  "assignment", "budget", "comparison", "helper-pool", "import-session",
-  "roster-import", "schedule", "score-bounds", "sets", "trial-ui", "worker-cache",
+  "assignment", "budget", "comparison", "helper-pool", "import-session", "music-cache",
+  "performance", "roster-import", "schedule", "score-bounds", "sets", "trial-ui", "worker-cache",
 ].map((name) => name + ".test.js"));
 
 const args = new Set(process.argv.slice(2));
@@ -22,6 +22,7 @@ const extra = args.has("--extended") ? [
   ["great.test.js", "--all-charts"],
   ["check-combo-interactions.js", "--extended"],
   ["check-combo-interactions.js", "--extended", "--support=27"],
+  ["performance.js", "--smoke"],
   ["speed.js", "--quick", "--helpers", "--helper-count=2", "--score", "--repeat", "--changed", "--check-cache",
     "--roster=presets/my-roster.json", "--now=2026-12-12T04:00:00Z"],
   ["speed.js", "--pick", "--quick", "--helpers", "--helper-count=2", "--score", "--repeat", "--changed",

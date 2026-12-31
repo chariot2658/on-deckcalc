@@ -225,7 +225,7 @@
     });
     const body = JSON.stringify(rest).slice(0, -1);
     return (power, perf, order, seed) =>
-      scoreOf(JSON.parse(session.run(`${body},"power":${power},"performers":${JSON.stringify(perf)},"skillOrder":${JSON.stringify(order)},"seed":${seed || 0}}`)), gekisou);
+      scoreOf(JSON.parse(session.run(`${body},"power":${power},"performers":${JSON.stringify(perf)},"skillOrder":${JSON.stringify(order)},"seed":${seed || 0}}`, scoreId)), gekisou);
   }
 
   /**
@@ -320,7 +320,7 @@
         const b = battle.byScore.get(sid);
         const gekisou = gekisouPlay(bt, b.percents, m.justTypes, [b.seeds[0].seed]);
         const tpl = gekisouRequest(session, JSON.parse(session.template(sid, battle.power, FPS)), sid, gekisou);
-        const run = (perf) => scoreOf(JSON.parse(session.run(JSON.stringify({ ...tpl, performers: perf }))), gekisou);
+        const run = (perf) => scoreOf(JSON.parse(session.run(JSON.stringify({ ...tpl, performers: perf }), sid)), gekisou);
         reqs.set(sid, { run, base: run([0, 1, 2, 3, 4].map(empty)) });
       }
       return reqs.get(sid);
@@ -381,7 +381,7 @@
         const b = battle.byScore.get(sid);
         const gekisou = gekisouPlay(bt, b.percents, m.justTypes, [b.seeds[0].seed]);
         const tpl = gekisouRequest(session, JSON.parse(session.template(sid, battle.power, FPS)), sid, gekisou);
-        runs.set(sid, (perf) => scoreOf(JSON.parse(session.run(JSON.stringify({ ...tpl, performers: perf }))), gekisou));
+        runs.set(sid, (perf) => scoreOf(JSON.parse(session.run(JSON.stringify({ ...tpl, performers: perf }), sid)), gekisou));
       }
       return runs.get(sid);
     };
@@ -679,6 +679,49 @@
     return JSON.stringify(d);
   }
 
+  // The pinned WASM predates condition 4013. Group charts by the song-band tests they pass,
+  // so each chart is loaded just once. As in deck-song-band.patch, 8000 is always false before
+  // applying _isPositive. Keep the original targets and all other skill conditions intact.
+  function replayByBand(mod, deck, text) {
+    const { MasterSkillCondition: cs, MasterSkillTarget: ts, MasterLiveMusic: songs } = deck.master;
+    const type = cs.columns.indexOf("_conditionType");
+    const tests = cs.rows.filter((r) => r[type] === 4013);
+    if (!tests.length) return new mod.ReplaySession(text);
+    const positive = cs.columns.indexOf("_isPositive");
+    const targets = new Map(ts.rows.map((r) => [r[ts.columns.indexOf("_id")], r[ts.columns.indexOf("_bandID")]]));
+    const bands = tests.map((r) => r[cs.columns.indexOf("_conditionTargetIDs")].map((id) => {
+      if (!targets.has(id)) throw new Error("Unknown song-band target " + id);
+      return targets.get(id);
+    }));
+    const groups = new Map(), byScore = new Map();
+    for (const song of songs.rows) {
+      const ids = song[songs.columns.indexOf("_bandIDs")];
+      const flags = bands.map((bs, i) => tests[i][positive] !== bs.some((b) => ids.includes(b)));
+      const key = flags.join(",");
+      if (!groups.has(key)) groups.set(key, { flags, charts: [] });
+      for (const col of ["_easyID", "_normalID", "_hardID", "_expertID"]) {
+        byScore.set(song[songs.columns.indexOf(col)], groups.get(key));
+      }
+    }
+    for (const chart of deck.charts) byScore.get(chart.scoreId).charts.push(chart);
+    for (const group of groups.values()) {
+      if (!group.charts.length) continue;
+      tests.forEach((r, i) => {
+        r[type] = 8000;
+        r[positive] = group.flags[i];
+      });
+      group.session = new mod.ReplaySession(JSON.stringify({ ...deck, charts: group.charts }));
+      delete group.charts;
+    }
+    const get = (id) => byScore.get(id).session;
+    return {
+      template: (id, ...args) => get(id).template(id, ...args),
+      describeChart: (id) => get(id).describeChart(id),
+      run: (request, id = JSON.parse(request).scoreId) => get(id).run(request),
+      free: () => { for (const g of groups.values()) if (g.session) g.session.free(); },
+    };
+  }
+
   /**
    * A ReplaySession on deck data `deckText` (patched by patchDeck when `patch` is given) whose `run` plays skills the
    * deck data has no effect rows for as none. The deck data is built with music-data, so after a masterdata update it
@@ -688,8 +731,9 @@
    */
   function openSession(mod, deckText, patch) {
     const text = patch ? patchDeck(deckText, patch) : deckText;
-    const session = new mod.ReplaySession(text);
-    const t = JSON.parse(text).master;
+    const deck = JSON.parse(text);
+    const session = replayByBand(mod, deck, text);
+    const t = deck.master;
     const keys = (name, col) => {
       const tb = t[name];
       const [i, l] = [tb.columns.indexOf(col), tb.columns.indexOf("_level")];
@@ -711,14 +755,14 @@
     });
     const run = session.run.bind(session);
     // Requests are only parsed again when the replay rejects one, so the usual path costs nothing.
-    session.run = (request) => {
+    session.run = (request, scoreId) => {
       try {
-        return run(request);
+        return run(request, scoreId);
       } catch (e) {
         if (!/unknown skill/.test(String((e && e.message) || e))) throw e;
         const r = JSON.parse(request);
         r.performers = r.performers.map(strip);
-        return run(JSON.stringify(r));
+        return run(JSON.stringify(r), scoreId);
       }
     };
     return session;
@@ -788,7 +832,7 @@
       const { performers: _p, skillOrder: _o, seed: _s, ...rest } = gekisouRequest(session, tpl, scoreId, { ranks: [1, 1, 1], justRate, justTypes });
       const body = JSON.stringify(rest).slice(0, -1);
       return (perf, order, seed) =>
-        JSON.parse(session.run(`${body},"performers":${JSON.stringify(perf)},"skillOrder":${JSON.stringify(order)},"seed":${seed}}`));
+        JSON.parse(session.run(`${body},"performers":${JSON.stringify(perf)},"skillOrder":${JSON.stringify(order)},"seed":${seed}}`, scoreId));
     };
     const just = playOf(1);
     const perfect = spec.missions.includes(3) ? playOf(0) : null;
@@ -898,6 +942,7 @@
       const hit = cache && (await cache.match(url));
       if (hit) return hit;
       const res = await fetch(url, { credentials: "omit" });
+      if (res.status === 404) throw new Error("找不到這版模擬資料（HTTP 404），請按「更新資料」後重新計算");
       if (!res.ok) throw new Error(url + ": HTTP " + res.status);
       if (cache) await cache.put(url, res.clone());
       return res;
