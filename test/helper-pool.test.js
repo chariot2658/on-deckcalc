@@ -31,7 +31,7 @@ function fixture(cores = 8) {
     terminate() { this.closed = true; }
   }
   const ctx = vm.createContext({ self: { navigator: { hardwareConcurrency: cores } }, Worker: Helper,
-    Engine: {}, importScripts() {}, console });
+    Engine: { plainDeck: (d) => d }, importScripts() {}, console });
   vm.runInContext(read("worker.js"), ctx);
   return { workers, pool: ctx.helperPool(8), split: ctx.splitRateWork, ctx };
 }
@@ -101,10 +101,77 @@ async function checkEarlyReplays() {
   pool.close();
 }
 
+async function checkRoomParts() {
+  const { ctx, pool } = fixture();
+  pool.close();
+  const musicIds = Array.from({ length: 64 }, (_, i) => i + 1);
+  const input = { objective: "points", multi: { auto: true }, accuracy: { perfectRate: 1 } };
+  const result = (id) => ({ results: [{ id }], perSong: [[{ chart: { musicId: 1 }, score: 1 }]] });
+  let reply, fail = false, retries = 0;
+  ctx.self.postMessage = (msg) => { reply = msg; };
+  ctx.console = { warn() {} };
+  vm.runInContext("replay = {}; master = { t: {} };", ctx);
+  ctx.engineInput = async () => input;
+  ctx.resultKey = () => "room";
+  ctx.gekisouCtx = () => ({});
+  ctx.Engine.searchBudget = () => ({});
+  ctx.Engine.gekisouSongGroups = () => [{ musicIds }];
+  ctx.Engine.search = (query) => {
+    retries++;
+    assert.equal(query.roomPart, undefined);
+    assert.equal(query.multi.pickSong, false);
+    return result("retry");
+  };
+  ctx.lazyPool = () => ({
+    close() {},
+    run(tasks, finish) {
+      // The later reply wins an exact tie. A lower sum loses even if
+      // its enumeration index is smaller and the displayed scores tie.
+      for (const [k, task] of tasks.entries()) if (!task.input.roomPart) finish(k, { results: [] });
+      for (let k = tasks.length - 1; k >= 0; k--) {
+        const part = tasks[k].input.roomPart;
+        if (!part) continue;
+        if (fail && part.index === 0) throw new Error("lost part");
+        finish(k, { ...result(part.index), roomBest: {
+          sum: part.index === 0 ? 0.9999 : 1, e: part.index,
+        } });
+      }
+    },
+  });
+  await ctx.savedDecks({ input });
+  assert.equal(reply.all.deck.id, 1);
+  assert.equal(retries, 0);
+  fail = true;
+  await ctx.savedDecks({ input });
+  assert.equal(reply.all.deck.id, "retry");
+  assert.equal(retries, 1);
+}
+
 async function check() {
+  await checkRoomParts();
   await checkReplayHelper();
   await checkEarlyReplays();
   assert.equal(fixture(2).pool, null);
+  const recycled = fixture(4);
+  await recycled.pool.run([{ id: 8 }], noop, noop, 1, true);
+  assert.ok(recycled.workers[0].closed);
+  assert.equal(recycled.workers.length, 4);
+  await recycled.pool.run([{ id: 9 }], noop, noop, 1);
+  assert.deepEqual(recycled.workers[3].sent, [9]);
+  recycled.pool.close();
+  const dynamic = fixture(4);
+  const work = [{ id: 12, type: "search" }, { id: 13, type: "search" }];
+  const done = [];
+  const pending = dynamic.pool.run(work, (k, result) => {
+    done.push(result);
+    if (k === 1) work.push({ id: 14, type: "samples" }, { id: 15, type: "samples" });
+  }, noop, 3, true);
+  dynamic.workers[2].fail(); // awaiting the first search reply, no pending request
+  await pending;
+  assert.deepEqual(dynamic.workers[2].sent, []);
+  assert.deepEqual(done.sort(), [12, 13, 14, 15]);
+  assert.ok(dynamic.workers.slice(0, 2).every((worker) => worker.closed && worker.sent.length === 1));
+  dynamic.pool.close();
   const { pool, workers, split } = fixture();
   assert.equal(workers.length, 6);
 

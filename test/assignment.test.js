@@ -1,7 +1,9 @@
 // Exhaustive oracle for the five-slot snap DP, including empty slots, tied rows and COMBO restrictions.
 // This suite needs neither game data nor a replay engine.
 const assert = require("node:assert/strict");
-const { bestAssignment, bestAssignmentK, assignmentBoundK, snapStates } = require("../search/assignment.js");
+const {
+  bestAssignment, assignmentByMask, bestAssignmentK, assignmentBoundK, snapStates, rankChoices, rankedSolver, quotaGains,
+} = require("../search/assignment.js");
 let seed = 0x357519;
 const rand = (n) => {
   seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
@@ -9,6 +11,27 @@ const rand = (n) => {
 };
 let visited = 0;
 const matrix = (n, f) => Array.from({ length: 5 }, (_, i) => Array.from({ length: n }, (_, j) => f(i, j)));
+
+// For each exact number of windows and COMBO slots, compare with all 3^5 choices.
+const gains = new Float64Array(36);
+for (let t = 0; t < 40; t++) {
+  const rows = Float64Array.from({ length: 27 }, () => rand(16));
+  const cards = [0, 1, 8, 5, 3, 6, 2];
+  const expected = new Float64Array(36);
+  function check(slot, index, value) {
+    if (slot === 5) {
+      expected[index] = Math.max(expected[index], value);
+      return;
+    }
+    const row = cards[slot + 2] * 3;
+    check(slot + 1, index, value + rows[row]);
+    check(slot + 1, index + 1, value + rows[row + 1]);
+    check(slot + 1, index + 6, value + rows[row + 2]);
+  }
+  check(0, 0, 0);
+  quotaGains(rows, cards, 2, gains);
+  assert.deepEqual(gains, expected);
+}
 
 function enumerate(n, fn) {
   const pick = Array(5);
@@ -31,6 +54,7 @@ for (let t = 0; t < 60; t++) {
   const W = matrix(n, () => rand(23) - 8);
   const mk = matrix(n, () => t % 13 === 0 ? 0 : rand(2));
   const best = Array(6).fill(-Infinity);
+  const byMask = new Float64Array(32);
   const constrained = Array(6).fill(-Infinity);
   const G = matrix(n, () => rand(8));
   const X = t % 3 === 0 ? null : matrix(n, () => rand(9) - 3);
@@ -55,12 +79,14 @@ for (let t = 0; t < 60; t++) {
   };
   let front = [];
   enumerate(n, (pick, used) => {
-    let weight = 0, k = 0;
+    let weight = 0, k = 0, mask = 0;
     for (let i = 0; i < 5; i++) if (pick[i] >= 0) {
+      mask |= 1 << i;
       weight += W[i][pick[i]];
       k += mk[i][pick[i]];
     }
     best[k] = Math.max(best[k], weight);
+    byMask[mask] = Math.max(byMask[mask], weight);
     if (fixed && (!(used & 1) || pick.some((j, i) => j >= 0 && !fixed.allowed[i][j]))) return;
     constrained[k] = Math.max(constrained[k], weight);
     const v = score(pick);
@@ -69,9 +95,33 @@ for (let t = 0; t < 60; t++) {
     front.push(v);
   });
   assert.equal(bestAssignment(W, n), Math.max(...best));
+  // A free slot may be left empty. Include all submasks of each mask.
+  for (let m = 1; m < 32; m++) {
+    for (let s = m; s; s = (s - 1) & m) byMask[m] = Math.max(byMask[m], byMask[s]);
+  }
+  assert.deepEqual(assignmentByMask(W, n), byMask);
+  const solve = rankedSolver(n);
+  // Make the scaled power plus rate exactly W, including negative rates.
+  const choices = W.map((row, i) => rankChoices(G[i], row.map((w, j) => w - 2 * G[i][j]), 2, mk[i]));
   for (const [k, value] of best.entries()) {
     assert.equal(bestAssignmentK(W, n, mk, k), value);
+    assert.equal(solve(choices, k), value);
+    assert.equal(solve(choices, k, 12), Math.max(12, value));
     assert.ok(assignmentBoundK(W, n, mk, k) >= value, "a feasible assignment exceeds the upper bound");
+  }
+  const unmarked = W.map((row, i) => rankChoices(row, Array(n).fill(0), 1, null, choices[i]));
+  assert.equal(solve(unmarked, 0), Math.max(...best));
+  assert.equal(solve(unmarked, 1), -Infinity);
+  // Refill changing columns several times. A previously winning column
+  // may drop out and let the fifth fixed choice back into contention.
+  const changing = W[0].map((_, j) => j).filter((j) => j % 3 === 0);
+  const fixedRows = W.map((row, i) => rankChoices(G[i],
+    row.map((w, j) => changing.includes(j) ? -Infinity : w), 2, mk[i]));
+  for (const boost of [10, -10, 0]) {
+    const rates = W.map((row) => row.map((w, j) => w + (changing.includes(j) ? boost : 0)));
+    const weights = rates.map((row, i) => row.map((x, j) => x + 2 * G[i][j]));
+    const mixed = rates.map((row, i) => rankChoices(G[i], row, 2, mk[i], choices[i], changing, fixedRows[i]));
+    for (let k = 0; k <= 5; k++) assert.equal(solve(mixed, k), bestAssignmentK(weights, n, mk, k));
   }
   if (fixed) {
     assert.equal(bestAssignment(W, n, fixed), Math.max(...constrained));
@@ -174,6 +224,29 @@ for (let t = 0; t < 50; t++) {
     const keep = (a) => a.prof && Number(a.prof.key) % 2 === 1;
     assert.deepEqual(run({ ...jd, reaches: keep }), original.filter(keep), "whole profiles only");
     assert.deepEqual(run({ ...jd, reaches: () => false }), []);
+    // The mask check may reject a whole class of prefixes before any
+    // per-prefix work, but an accepted profile retains every way to form it.
+    if (windows.some((row) => row.some(Boolean))) {
+      assert.deepEqual(run({ ...jd, reachesMask: () => false, reaches: () => assert.fail() }), []);
+      assert.deepEqual(run({ ...jd, reachesMask: (mask) => !!mask, reaches: keep }), original.filter(keep));
+    }
+  }
+}
+
+// A count bound may leave holes. Preserve all tied placements of each
+// feasible profile, including when some hosts supply no window.
+for (const mixed of [false, true]) {
+  const G = matrix(7, (i, j) => 1 + (i + j) % 3), zero = Array(7).fill(0);
+  const profiles = Array.from({ length: 6 }, (_, count) => ({ key: String(count), count }));
+  const jd = {
+    wins: (i, j) => j < 5 && (!mixed || i !== 2) ? { list: [j] } : null,
+    add: (p) => profiles[(p?.count || 0) + 1],
+  };
+  const run = (windowCounts) => snapStates(G, zero, zero, 7, null, null, { ...jd, windowCounts });
+  const all = run();
+  assert.ok(all.some((a) => a.prof?.count === 2));
+  for (const bits of [1, 2, 5, 10, 32, 63]) {
+    assert.deepEqual(run(bits), all.filter((a) => bits & (1 << (a.prof?.count || 0))));
   }
 }
 

@@ -598,6 +598,13 @@ function createResultView(deps) {
     const b = Engine.searchBudget(out.input.searchMode);
     const u = savedUnit(out);
     const groups = out.groups || [];
+    if (out.comparing) {
+      el.innerHTML = `<div class="panel" role="status">
+        <h2>預存隊伍（公開房）</h2>
+        <p>${groups.length} 組預存隊伍已完成模擬，可以先在遊戲內編組。逐曲最佳隊與一隊打全部的比較完成後會自動顯示。</p>
+      </div>${groups.map((g) => savedCard(g, out)).join("")}`;
+      return;
+    }
     const songs = out.songs || [];
     const mean = (f) => {
       const xs = songs.map(f).filter((x) => x !== null && x !== undefined);

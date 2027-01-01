@@ -129,7 +129,7 @@ def main():
         print(f"注意：nnnotes 是 {have[:8]}，部署用的是 {pins['NNNOTES_COMMIT'][:8]}", flush=True)
 
     charts = update_charts()
-    tools = [TOOLS / n for n in ("build-music-data.py", "publish-music-data.js", "fetch-charts.py", "build-pins.env", "deck-model.json", *PATCHES)] + [SITE / "charts.js"]
+    tools = [TOOLS / n for n in ("build-music-data.py", "publish-music-data.js", "combo-samples.js", "fetch-charts.py", "build-pins.env", "deck-model.json", *PATCHES)] + [SITE / "charts.js", SITE / "engine.js", SITE / "core/power.js", SITE / "core/gekisou.js", SITE / "simulate.js"]
     version = json.loads((ROOT / "moenotes-masterdata" / "current_version.json").read_text(encoding="utf-8"))["regions"]["hk-tw-mo"]["version"]
     charts_sha = json.loads((charts / "manifest.json").read_text(encoding="utf-8"))["servers"]["intl"]["sha256"]
     stamp = f"{version} {charts_sha} {sha256(*tools)}"
@@ -151,7 +151,7 @@ def main():
             (next((out / "replay").iterdir()) / "engine" / name).write_bytes(t.extractfile(member).read())
     whole_deck = BUILD / "deck-data.whole.json"
     shutil.copy2(next((out / "replay").iterdir()) / "deck-data.json", whole_deck)
-    run("node", TOOLS / "publish-music-data.js", "--data", out, "--charts", charts)
+    run("node", TOOLS / "publish-music-data.js", "--data", out, "--charts", charts, "--master", masterdata)
     install(out, whole_deck)
     whole_deck.unlink()
     done.write_text(stamp, encoding="utf-8")

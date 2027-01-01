@@ -43,7 +43,7 @@ jobs:
         run: |
           master=$(curl -fsSL --retry 3 https://raw.githubusercontent.com/StarMoe-org/moenotes-masterdata/main/current_version.json | jq -er '.regions["hk-tw-mo"].version')
           charts=$(jq -er .servers.intl.sha256 charts/manifest.json)
-          tool=$(cat deckcalc/tools/build-music-data.py deckcalc/tools/publish-music-data.js deckcalc/tools/fetch-charts.py deckcalc/charts.js deckcalc/tools/deck-model.json deckcalc/tools/deck-model-tolerance.patch deckcalc/tools/deck-gekisou-levels.patch deckcalc/tools/deck-song-band.patch | sha256sum | cut -c1-32)
+          tool=$(cat deckcalc/tools/build-music-data.py deckcalc/tools/publish-music-data.js deckcalc/tools/combo-samples.js deckcalc/engine.js deckcalc/core/power.js deckcalc/core/gekisou.js deckcalc/simulate.js deckcalc/tools/fetch-charts.py deckcalc/charts.js deckcalc/tools/deck-model.json deckcalc/tools/deck-model-tolerance.patch deckcalc/tools/deck-gekisou-levels.patch deckcalc/tools/deck-song-band.patch | sha256sum | cut -c1-32)
           echo "masterdata $master, charts $charts, tool $tool"
           echo "key=music-data-$(printf '%s ' "$master" "$charts" "$tool" "$DECK_COMMIT" "$NNNOTES_COMMIT" | sha256sum | cut -c1-32)" >> "$GITHUB_OUTPUT"
 
@@ -115,7 +115,7 @@ jobs:
           # The engine is published with its license.
           pkg="ournotes-replay-wasm-$DECK_TAG"
           tar -xzf "$pkg.tar.gz" --strip-components=1 -C music-data/replay/*/engine "$pkg/LICENSE-MIT" "$pkg/LICENSE-APACHE"
-          node deckcalc/tools/publish-music-data.js --data music-data --charts charts
+          node deckcalc/tools/publish-music-data.js --data music-data --charts charts --master masterdata/hk-tw-mo
       - uses: actions/cache/save@v6
         if: steps.data.outputs.cache-hit != 'true'
         with:

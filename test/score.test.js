@@ -48,6 +48,18 @@ const REF = [
     return;
   }
   const rates = new Map(); // scoreId -> Map key -> rate
+  const challengeRate = await S.challengeSamples(md.replay.sha256);
+  if (challengeRate) {
+    const data = require("../music-data/challenge-samples.json");
+    const sid = Number(Object.keys(data.rows)[0]);
+    const { pairs } = E.scoreScope({
+      master: m, members: roster.members, snaps: roster.snaps, player: roster.player,
+      mode: "challenge", objective: "points", perPowerByScore: perPower, now,
+    });
+    const fresh = S.snapSkillRates(session, m, sid, pairs, null);
+    assert.ok(fresh.size);
+    for (const [key, rate] of fresh) assert.strictEqual(challengeRate(sid, key), rate, key);
+  }
   for (const ref of REF) {
     const input = {
       master: m, event: ref.mode === "challenge" ? m.events.get(1) : null, mode: ref.mode, objective: "score",

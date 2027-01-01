@@ -33,6 +33,7 @@
 4. 多人（激奏）打公開房時，「激奏的歌」選「預存隊伍（公開房）」，按「計算預存隊伍」：依激奏三段的種類（全 COMBO、全 LUCK、全 JUST、混合）各算出一隊，
    在遊戲裡各存成一組編組。抽到歌之後大約有 10 秒可以換隊，看那首歌三段激奏的種類換成對應的編組（結果下方的「抽到的歌 → 用哪一隊」可以查歌名）。
    「活動點數」「活動道具」「最高分數」都能用。第一次計算要先用整場模擬量資料，約數十秒到數分鐘，會同時使用電腦的多個核心。同一次開啟頁面再算會快很多。
+   大型公開房用「快速」搜尋活動收益時，若採自動估計對手、全 Perfect、沒有斷 combo、至少 64 首歌且可使用至少 5 個輔助 Worker，會先顯示已完成模擬的預存隊伍。這時就能在遊戲內編組。等逐曲最佳隊與一隊打全部的比較完成，頁面會自動補上結果。
 5. 激奏舞台（排位對戰，2026-10-28 開始）：「模式」選「激奏舞台」，選聯賽（樂團）和段位，按「計算激奏舞台隊伍」。
    畫面會顯示這個聯賽現在的規則（三段激奏都變成同一種、歌曲屬性）和接下來幾天的規則，以及各名次拿到的 LP。
    結果是「抽到哪首都用這隊」的一隊（依這個聯賽全部歌的平均激奏分數），下方列出每首歌自己的最佳隊。
@@ -115,7 +116,9 @@
 
 網站上不放音符：部署的資料只有統計數字和整場模擬要用的數值表（`tools/publish-music-data.js` 拿掉音符、歌名、作詞作曲和技能文字）。音符由瀏覽器第一次模擬時從 haneoka.org 下載譜面檔並換算，多花幾秒，之後讀快取（譜面原本放在 haneoka-gakuen/ournotes-charts，2026-11-10 下架；haneoka.org 上是同樣的檔案）。換算的 `charts.js` 是 nnnotes 轉換程式的移植，部署前會逐張和 Python 版比對，有一張不同就不部署；瀏覽器組回來後也會核對整份資料的 SHA-256；舊譜面剛被改過、網站還沒重建時會對不上，要等重建完再按「更新資料」。
 
-本機也能自己建：`python -I deckcalc/tools/build-local.py`（需要工作區的 nnnotes 和 moenotes-masterdata clone，以及 git、cargo、node 和 Python 的 numpy、pycryptodome；約 12 分鐘）。結果和部署的一樣不含音符，放在 `music-data/`（git 不追蹤）和測試用的 `../data`，本機網站會優先用它，按「更新資料」生效。
+本機也能自己建：`python -I deckcalc/tools/build-local.py`（需要工作區的 nnnotes 和 moenotes-masterdata clone，以及 git、cargo、node 和 Python 的 numpy、pycryptodome）。結果和部署的一樣不含音符，放在 `music-data/`（git 不追蹤）和測試用的 `../data`，本機網站會優先用它，按「更新資料」生效。
+
+建置時也會量好五人房平均名次、JUST 率 50% 的 COMBO 單技能加成，以及台港澳最近三期挑戰活動的快照技能，分別存成 `music-data/combo-samples.json` 和 `music-data/challenge-samples.json`。這些資料可供不同卡池共用，能縮短首次配隊時間。版本或設定不符、缺少量測值時會即時量測。已有完整測試回放時，可在 `deckcalc/` 執行 `node tools/combo-samples.js` 單獨重建。
 
 ournotes-deck 對每張譜面有一項自我檢查，卡住 nnnotes 的就是它：10009100（EASY）差 2353 分、上限 2208 分，約分數的 0.03%。自己建的版本把這項檢查放寬到 0.1%（`tools/deck-model-tolerance.patch`，超過原上限的譜面會印在建置紀錄裡），其他計算不變。
 

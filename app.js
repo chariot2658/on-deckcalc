@@ -918,15 +918,23 @@
     // The worker measures on the replay first (progress messages by stage): COMBO count-up shares and, for the score
     // objective, snap skills; saved decks then search and simulate.
     const STAGES = { arena: "量激奏舞台的譜面", combo: "量 COMBO 激奏數加成", rank: "量 COMBO 段的任務 pt 範圍", rates: "模擬快照技能", rewards: "模擬評級與活動收益", orders: "模擬 120 種出場順序", search: arena ? "搜尋隊伍" : "搜尋預存隊伍", simulate: arena ? "模擬隊伍" : "模擬預存隊伍" };
-    const progress = (done, total, stage) => {
+    let cpPlan = null;
+    const showResult = (out) => {
+      resetResultSelection();
+      state.lastResults = { ...out, eventId: ev._id, mode: s.mode, input, cpPlan, settings: s, key };
+      refreshCalculationStatus();
+      renderResults(state.lastResults);
+    };
+    const progress = (done, total, stage, groups) => {
       if (id !== calculationId || key !== calculationKey()) return;
+      if (groups) showResult({ saved: true, simulated: true, comparing: true, groups });
       const current = $("#run");
-      if (current) current.textContent = `${STAGES[stage] || STAGES.rates}… ${Math.floor((done / Math.max(1, total)) * 100)}%`;
+      if (current) current.textContent = stage === "compare" ? "比較逐曲與全曲隊伍…" :
+        `${STAGES[stage] || STAGES.rates}… ${Math.floor((done / Math.max(1, total)) * 100)}%`;
     };
     try {
       // Normal lives also earn CP (by rank only). Value it at what the best challenge deck turns it into, so the
       // ranking weighs rank (CP) and point bonus together.
-      let cpPlan = null;
       if (s.mode === "normal" && s.objective === "points" && !isSkip && hasChallenge) {
         const ch = await runSearch({ ...input, mode: "challenge", boosts: 200, topK: 1, compareSongs: false, perMinute: null }, ev._id);
         if (id !== calculationId || key !== calculationKey()) return;
@@ -938,10 +946,7 @@
       }
       const out = saved ? { ...(await runSaved(input, ev._id, progress)), saved: true } : await runSearch(input, ev._id, progress);
       if (id !== calculationId || key !== calculationKey()) return;
-      resetResultSelection();
-      state.lastResults = { ...out, eventId: ev._id, mode: s.mode, input, cpPlan, settings: s, key };
-      refreshCalculationStatus();
-      renderResults(state.lastResults);
+      showResult(out);
     } catch (e) {
       if (id !== calculationId || key !== calculationKey()) return;
       console.error(e);
@@ -954,6 +959,10 @@
         const current = $("#run");
         current.disabled = Object.keys(state.roster.members).length < 5;
         current.textContent = runLabel(state.settings);
+        if (state.lastResults?.comparing && state.lastResults.key === key) {
+          state.lastResults = null;
+          refreshCalculationStatus();
+        }
         if (key !== calculationKey() && !state.lastResults) {
           $("#results").innerHTML = '<p class="panel warn">計算期間條件已變更，請重新計算。</p>';
         }

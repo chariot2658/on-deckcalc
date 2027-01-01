@@ -39,6 +39,45 @@ const battle = E.battleFromMusicData(md);
   const browser = vm.createContext({ self: {} });
   for (const file of [...require("./scripts.js").engineScripts, "simulate.js"]) vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), browser);
   const sid = scope.scoreIds[0], ctx = S.comboContext(m, scope.keys, scope.support, scope.idle);
+  const setting = "r12345:0.5";
+  const percents = battle.byScore.get(sid).percents;
+  const settings = { ranks: [1, 2, 3, 4, 5], justRate: 0.5, percents };
+  const measured = S.comboBoostsWith(session, ctx, settings, sid, scope.keys);
+  const sample = { ...ctx, replay: md.replay.sha256, setting, justTypes: [...ctx.justTypes] };
+  browser.fetch = async (url) => {
+    assert.equal(url, "music-data/combo-samples.json");
+    return { ok: true, json: async () => sample };
+  };
+  const load = () => browser.self.Simulate.comboSamples(md.replay.sha256, setting, ctx);
+  assert.equal(await load(), null, "incomplete file falls back to replay");
+  Object.assign(sample, { hosts: ctx.rows, keys: scope.keys, rows: { [sid]: [percents] } });
+  const fromBrowser = await load();
+  assert.equal(fromBrowser(sid, percents, scope.keys), null, "incomplete row");
+  sample.rows[sid].push(scope.keys.map((k) => measured.b.get(k)));
+  assert.deepStrictEqual(structuredClone(fromBrowser(sid, percents, scope.keys).b), measured.b);
+  sample.rows[sid][1][0] = "xx";
+  const partial = structuredClone(fromBrowser(sid, percents, scope.keys));
+  assert.equal(partial.b.size, scope.keys.length - 1);
+  assert.deepStrictEqual(S.comboBoostsWith(session, ctx, settings, sid, scope.keys, partial), measured);
+  browser.fetch = async () => ({ ok: true, json: async () => ({
+    replay: md.replay.sha256, keys: { hit: 0, broken: 1 }, rows: { [sid]: [0, null] },
+  }) });
+  const challenge = browser.self.Simulate.challengeSamples;
+  assert.equal(await challenge("stale"), null);
+  const rate = await challenge(md.replay.sha256);
+  assert.strictEqual(rate(sid, "hit"), 0);
+  assert.strictEqual(rate(sid, "broken"), undefined);
+  assert.strictEqual(rate(sid + 1, "hit"), undefined);
+  assert.strictEqual(await S.comboSamples("different", setting, ctx), null);
+  assert.strictEqual(await S.comboSamples(md.replay.sha256, "r12345:0.25", ctx), null);
+  const read = await S.comboSamples(md.replay.sha256, setting, ctx);
+  if (read) {
+    assert.strictEqual(read(sid, [], scope.keys), null);
+    assert.strictEqual(read(sid, percents, ["unknown"]).b.size, 0);
+    const entry = read(sid, percents, scope.keys);
+    assert.strictEqual(entry.b.size, scope.keys.length);
+    assert.deepStrictEqual(S.comboBoostsWith(session, ctx, settings, sid, scope.keys, entry), measured);
+  }
   const btChart = { rank: 3, justRate: 0.5, percents: battle.byScore.get(sid).percents };
   const clone = structuredClone(browser.self.Simulate.comboBoostsWith(session, structuredClone(ctx), btChart, sid, scope.keys));
   for (const match of [0, 1]) assert.strictEqual(E.comboCountBoost(clone, scope.keys.slice(0, 3), match), E.comboCountBoost(comboBoost.byScore.get(sid), scope.keys.slice(0, 3), match));

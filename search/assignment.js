@@ -195,11 +195,12 @@
     };
     // The states after snap j may go on a free slot of any of `states`.
     const rest = useful.slice(winAny.length);
-    const step = (states, j) => {
+    const step = (states, j, blocked = 0) => {
       const required = fixed && fixed.required[j];
       const next = states.map((b) => required ? [] : b.slice());
       const isWin = winAny.includes(j);
       for (let mask = 0; mask < 32; mask++) {
+        if (blocked & (1 << mask)) continue;
         for (const st of states[mask]) {
           // A window snap adds its own X; any other snap the X of the state's (final) profile.
           const Xs = X && !isWin && st.prof ? jd.Xof(st.prof, rest) : X;
@@ -234,24 +235,18 @@
     for (const j of useful) states = step(states, j);
     return front([].concat(...states));
 
-    // In a public room the window snaps come first. No subsequent column
-    // can change a profile. Bound each prefix with the attainable power
-    // and item bonuses on its remaining slots (ignoring pair rates here,
-    // since reaches already gives every chart its optimistic rate).
+    // After the window columns, the profile is fixed. For each set of
+    // free slots, allow the best possible item bonus on the rest.
     function liveProfiles(states) {
-      const tail = itemStates();
+      const items = slotOk.map((ok) => rest.map((j) => ok[j] ? snapItem[j] : 0));
+      const bonus = assignmentByMask(items, rest.length);
+      jd.prepare?.(rest, slotOk, winAny);
       const live = new Set();
       for (let mask = 0; mask < 32; mask++) {
-        const free = 31 ^ mask;
-        const options = [];
-        for (let m = free; ; m = (m - 1) & free) {
-          options.push(...tail[m]);
-          if (!m) break;
-        }
-        const best = front1(options);
+        if (!states[mask].length || (jd.reachesMask && !jd.reachesMask(mask))) continue;
         for (const a of states[mask]) {
           if (live.has(a.prof)) continue;
-          if (jd.reaches(a, mask, best)) live.add(a.prof);
+          if (jd.reaches(a, mask, bonus[31 ^ mask])) live.add(a.prof);
         }
       }
       // Drop whole profiles only. The original ordering and dominance
@@ -319,15 +314,30 @@
         if (a.power === power && a.it === it) break;
         p++;
       }
-      let n = p;
-      for (let k = p; k < list.length; k++) {
+      const next = { pt: 0, it, x, power, prof: st.prof, pick: { i, j, prev: st.pick } };
+      if (p === list.length) {
+        list.push(next);
+        return;
+      }
+      // Carry the displaced entry until the first dominated one. After
+      // that the write cursor never overtakes the read cursor.
+      let displaced = list[p];
+      list[p] = next;
+      let n = p + 1;
+      while (displaced.it > it || displaced.x > x) {
+        if (n === list.length) {
+          list.push(displaced);
+          return;
+        }
+        const old = list[n];
+        list[n++] = displaced;
+        displaced = old;
+      }
+      for (let k = n; k < list.length; k++) {
         const a = list[k];
         if (a.it > it || a.x > x) list[n++] = a;
       }
-      list.length = n;
-      const next = { pt: 0, it, x, power, prof: st.prof, pick: { i, j, prev: st.pick } };
-      if (p === n) list.push(next);
-      else list.splice(p, 0, next);
+      if (n < list.length) list.length = n;
     }
 
     // Without pair rates in the DP (points) the other snaps add the same at every profile, so their DP runs once, from
@@ -336,7 +346,34 @@
     // profiles).
     function shared() {
       let s1 = empty();
-      for (const j of winAny) s1 = step(s1, j);
+      // With exactly one window per eligible slot, a mask fixes the
+      // number of windows and the profile records that same count.
+      const byMask = jd.windowCounts && winAny.every((j) =>
+        slotOk.every((ok, i) => !ok[j] || jd.wins(i, j)?.list?.length === 1));
+      let blocked = 0, keep = -1;
+      if (byMask) {
+        const max = 31 - Math.clz32(jd.windowCounts);
+        keep = 0;
+        for (let mask = 0; mask < 32; mask++) {
+          let n = 0;
+          for (let bits = mask; bits; bits &= bits - 1) n++;
+          if (n >= max) blocked |= 1 << mask;
+          if (jd.windowCounts & (1 << n)) keep |= 1 << mask;
+        }
+      }
+      for (const j of winAny) s1 = step(s1, j, blocked);
+      // A profile can be reached by several placements. Only remove it
+      // when none uses a feasible window count. Keep first-encounter ties.
+      let live;
+      if (!byMask && jd.windowCounts && jd.windowCounts !== 63) {
+        live = new Set();
+        for (const list of s1) for (const a of list) {
+          if (live.has(a.prof)) continue;
+          let n = 0;
+          for (let p = a.pick; p; p = p.prev) if (jd.wins(p.i, p.j)) n++;
+          if (jd.windowCounts & (1 << n)) live.add(a.prof);
+        }
+      }
       let s2 = noPoints ? itemStates() : empty();
       if (!noPoints) for (const j of rest) s2 = step(s2, j);
       const sub = [];
@@ -350,7 +387,9 @@
       }
       const out = [];
       for (let m1 = 0; m1 < 32; m1++) {
+        if (!(keep & (1 << m1))) continue;
         for (const a of s1[m1]) {
+          if (live && !live.has(a.prof)) continue;
           for (const b of sub[31 & ~m1]) out.push({ pt: a.pt + b.pt, it: a.it + b.it, x: 0, power: a.power + b.power, a, b, prof: a.prof });
         }
       }
@@ -547,6 +586,12 @@
    */
   function bestAssignment(W, nSnaps, fixed = null) {
     if (fixed) return bestAssignmentK(W, nSnaps, null, 0, fixed);
+    return assignmentByMask(W, nSnaps)[31];
+  }
+
+  // Each mask lists the slots available, not required. Initial zeroes
+  // allow any subset to stay empty, including when all weights are negative.
+  function assignmentByMask(W, nSnaps) {
     // A slot takes one of its five largest weights (snapStates' argument), so only those snaps enter the DP.
     const use = new Uint8Array(nSnaps);
     for (let i = 0; i < 5; i++) {
@@ -557,17 +602,15 @@
       if (!use[j]) continue;
       for (let mask = 31; mask >= 0; mask--) {
         const b = best[mask];
-        for (let i = 0; i < 5; i++) {
-          const bit = 1 << i;
-          if (mask & bit) continue;
+        for (let free = 31 ^ mask; free; free &= free - 1) {
+          const bit = free & -free;
+          const i = 31 - Math.clz32(bit);
           const x = b + W[i][j];
           if (x > best[mask | bit]) best[mask | bit] = x;
         }
       }
     }
-    let a = 0;
-    for (let mask = 0; mask < 32; mask++) if (best[mask] > a) a = best[mask];
-    return a;
+    return best;
   }
 
   /**
@@ -598,9 +641,10 @@
           // Descending masks consume the previous layer before a new value
           // reaches this mask. Do not carry a state that skipped a required snap.
           if (fixed && fixed.required[j]) best[mask * S + n] = -Infinity;
-          for (let i = 0; i < 5; i++) {
-            const bit = 1 << i;
-            if ((mask & bit) || (fixed && !fixed.allowed[i][j])) continue;
+          for (let free = 31 ^ mask; free; free &= free - 1) {
+            const bit = free & -free;
+            const i = 31 - Math.clz32(bit);
+            if (fixed && !fixed.allowed[i][j]) continue;
             const n2 = mk ? n + mk[i][j] : 0;
             if (n2 > k) continue;
             const x = b + W[i][j];
@@ -647,7 +691,102 @@
     return a - loss;
   }
 
+  // A slot can always take one of its five best choices in its class:
+  // the four other slots can block at most four of them. Slots without
+  // a window may also stay empty, including when every weight is negative.
+  // Weights occupy [0,5) for ordinary snaps and [5,10) for windows.
+  // The next ten entries hold the corresponding snap indices (-1 for empty).
+  // When updating a row, fixed holds the rankings outside columns.
+  function rankChoices(power, rate, scale, marks, row = null, columns = null, fixed = null) {
+    row ||= new Float64Array(20);
+    if (fixed) row.set(fixed);
+    else {
+      row.fill(0, 0, 5);
+      row.fill(-Infinity, 5, 10);
+      row.fill(-1, 10);
+    }
+    const count = columns ? columns.length : power.length;
+    for (let t = 0; t < count; t++) {
+      const j = columns ? columns[t] : t;
+      const w = scale * power[j] + rate[j];
+      const start = marks && marks[j] ? 5 : 0;
+      let at = start + 4;
+      if (w <= row[at]) continue;
+      while (at > start && w > row[at - 1]) {
+        row[at] = row[at - 1];
+        row[at + 10] = row[at + 9];
+        at--;
+      }
+      row[at] = w;
+      row[at + 10] = j;
+    }
+    return row;
+  }
+
+  // Return max(floor, best distinct sum) for exactly k window slots.
+  // suffix[6*i+n] allows reuse of a snap in slots i..4 with n windows.
+  // Descending weights let the walk skip a whole class once it falls
+  // below the incumbent even with that optimistic completion.
+  function rankedSolver(nSnaps) {
+    const used = new Uint8Array(nSnaps);
+    const suffix = new Float64Array(36).fill(-Infinity);
+    suffix[30] = 0;
+    let rows, best;
+    function walk(i, left, sum) {
+      if (i === 5) {
+        if (sum > best) best = sum;
+        return;
+      }
+      const row = rows[i];
+      for (let mark = 0; mark <= (left ? 1 : 0); mark++) {
+        const rest = suffix[6 * (i + 1) + left - mark];
+        for (let t = mark * 5; t < mark * 5 + 5; t++) {
+          const next = sum + row[t];
+          if (next + rest <= best) break;
+          const j = row[t + 10];
+          if (j < 0) {
+            walk(i + 1, left - mark, next);
+            break;
+          }
+          if (used[j]) continue;
+          used[j] = 1;
+          walk(i + 1, left - mark, next);
+          used[j] = 0;
+        }
+      }
+    }
+    return (choices, k, floor = -Infinity) => {
+      rows = choices;
+      best = floor;
+      for (let i = 4; i >= 0; i--) {
+        const o = 6 * i;
+        suffix[o] = rows[i][0] + suffix[o + 6];
+        for (let n = 1; n <= Math.min(k, 5 - i); n++) {
+          suffix[o + n] = Math.max(rows[i][0] + suffix[o + n + 6], rows[i][5] + suffix[o + n + 5]);
+        }
+      }
+      if (suffix[k] > best) walk(0, k, 0);
+      return best;
+    };
+  }
+
+  // Each member has three nonnegative ceilings (other, COMBO, JUST).
+  // Update backwards so each slot contributes once. Missing categories
+  // can optimistically take zero. Only states with a + b <= 5 are read.
+  function quotaGains(rows, cards, offset, dp) {
+    dp[0] = 0;
+    for (let i = 0; i < 5; i++) {
+      const row = 3 * cards[offset + i];
+      const other = rows[row], combo = rows[row + 1], just = rows[row + 2];
+      for (let a = i + 1; a >= 0; a--) for (let b = i + 1 - a; b >= 0; b--) {
+        const ix = 6 * a + b;
+        dp[ix] = Math.max(a + b <= i ? dp[ix] + other : 0,
+          a ? dp[ix - 6] + just : 0, b ? dp[ix - 1] + combo : 0);
+      }
+    }
+  }
+
   return {
-    snapStates, bestAssignment, bestAssignmentK, assignmentBoundK,
+    snapStates, bestAssignment, assignmentByMask, bestAssignmentK, assignmentBoundK, rankChoices, rankedSolver, quotaGains,
   };
 })());

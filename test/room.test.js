@@ -103,6 +103,14 @@ for (const accuracy of [{ perfectRate: 1, breaks: 0 }, { perfectRate: 0.98, brea
   assert.ok(top.stats.evaluated < all.stats.evaluated);
   assert.deepEqual(top.results, all.results.slice(0, 2));
   assert.deepEqual(top.songs, all.songs);
+  if (!accuracy.breaks) {
+    const full = E.search({ ...input, accuracy, topK: 1, songsOnly: true, songTopK: 2 });
+    const combine = [0, 1].flatMap(index => E.search({ ...input, accuracy, topK: 1, songsOnly: true, songTopK: 2,
+      songPart: { index, count: 2 } }).songCandidates);
+    const ids = (ds, id) => ds.filter((d) => d.chart.musicId === id);
+    for (const id of input.musicIds) assert.deepEqual(ids(combine, id).length, ids(full.songCandidates, id).length);
+    for (const id of input.musicIds) assert.deepEqual(ids(combine, id), ids(full.songCandidates, id));
+  }
   const counts = new Map();
   assert.deepEqual(top.songCandidates, all.songCandidates.filter(({ chart: { musicId } }) => {
     counts.set(musicId, (counts.get(musicId) || 0) + 1);
@@ -122,15 +130,35 @@ for (const accuracy of [{ perfectRate: 1, breaks: 0 }, { perfectRate: 0.98, brea
 console.log("private-room points, JUST profiles and full chart candidates OK");
 
 // One formation across songs must use the same leader and distinct snaps.
-// The unbounded search retains every set, bypassing the joint bonus bound.
-for (const objective of ["items", "points"]) {
-  const run = (topK) => E.search({ ...input, objective, topK, multi: { ...input.multi, pickSong: false } });
+// The unbounded search retains every set, bypassing the joint bonus and
+// prefix bounds. Include both endpoints of the JUST rate as well.
+for (const [objective, justRate] of [["items", 0.5], ["points", 0.5], ["points", 0], ["items", 1]]) {
+  const run = (topK, roomPart) => E.search({ ...input, objective, topK, roomPart, multi: { ...input.multi, pickSong: false, justRate } });
   const all = run(1000), top = run(2);
   assert.ok(all.random && all.stats.sets < 1000 && all.stats.groups > 1);
   assert.ok(all.results.length > top.results.length && top.results.length === 2);
   assert.deepEqual(top.results, all.results.slice(0, 2));
   assert.deepEqual(top.perSong, all.perSong.slice(0, 2));
   assert.deepEqual(top.songs, all.songs);
+  if (justRate === 0.5) {
+    const parts = [2, 1, 0].map((index) => run(1, { index, count: 3 }));
+    parts.sort((a, b) => b.roomBest.sum - a.roomBest.sum || a.roomBest.e - b.roomBest.e);
+    assert.deepEqual(parts[0].results, all.results.slice(0, 1));
+    assert.deepEqual(parts[0].perSong, all.perSong.slice(0, 1));
+    assert.deepEqual(parts[0].songs, all.songs);
+    if (objective === "points") {
+      // With no pruning, each set beyond the common prefix has one owner.
+      const seen = new Map();
+      const key = (d) => d.members.map((v) => v.id).sort().join(",");
+      for (const index of [0, 1, 2]) {
+        for (const d of run(1000, { index, count: 3 }).results) seen.set(key(d), (seen.get(key(d)) || 0) + 1);
+      }
+      assert.ok(all.results.length > 8);
+      assert.deepEqual(new Set(seen.keys()), new Set(all.results.map(key)));
+      assert.equal([...seen.values()].filter((n) => n === 3).length, 8);
+      assert.ok([...seen.values()].every((n) => n === 1 || n === 3));
+    }
+  }
 }
 console.log("public-room points and items, shared formations and alternate charts OK");
 

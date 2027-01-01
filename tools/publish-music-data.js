@@ -1,6 +1,6 @@
 // Prepares a build of tools/build-music-data.py for the public site: no notes and no game text.
 //
-//   node tools/publish-music-data.js --data DIR --charts CHARTS
+//   node tools/publish-music-data.js --data DIR --charts CHARTS [--master MASTER]
 //
 // - Every chart is converted again with charts.js, the code the browser runs, and has to give the Python build's bytes;
 //   otherwise this fails and the last deployment stays up.
@@ -56,6 +56,12 @@ const CHARTS_URL = "https://haneoka.org/assets/intl/Assets/AddressableResources/
   };
   const manifestText = JSON.stringify(manifest) + "\n";
   const name = sha256(manifestText);
+  const file = path.join(data, "music-data.json");
+  // Measure before stripping notes, but bind to the final public manifest.
+  if (process.argv.includes("--master")) await require("./combo-samples.js")({
+    masterDir: arg("master"), musicFile: file, replayDir: path.resolve(oldDir),
+    out: path.join(data, "combo-samples.json"), replayHash: name,
+  });
 
   fs.writeFileSync(path.join(oldDir, "deck-data.json"), stripped);
   fs.writeFileSync(path.join(oldDir, "manifest.json"), manifestText);
@@ -63,7 +69,6 @@ const CHARTS_URL = "https://haneoka.org/assets/intl/Assets/AddressableResources/
   fs.rmSync(path.join(oldDir, "snap-labels.json"), { force: true });
   fs.renameSync(oldDir, path.join(replayRoot, name));
 
-  const file = path.join(data, "music-data.json");
   const md = JSON.parse(fs.readFileSync(file, "utf8"));
   for (const k of TOP_TEXT) delete md[k];
   for (const s of md.songs) for (const k of SONG_TEXT) delete s[k];
