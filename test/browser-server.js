@@ -19,6 +19,10 @@ for (const name of ["index.html", "style.css", ...pageScripts, "worker.js", "sim
 assets.set("/", assets.get("/index.html"));
 const { manifest, sha256, musicData, engineJs, engineWasm, deckData } = require("./verify-data.js")();
 add("music-data/music-data.json", musicData);
+for (const name of ["combo-samples.json", "challenge-samples.json"]) {
+  const file = path.resolve(__dirname, "../music-data", name);
+  if (fs.existsSync(file)) add("music-data/" + name, fs.readFileSync(file));
+}
 const levels = path.resolve(__dirname, "../../data/gekisou-levels.json");
 if (fs.existsSync(levels)) add("music-data/gekisou-levels.json", fs.readFileSync(levels));
 const replay = "music-data/replay/" + sha256 + "/";

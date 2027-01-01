@@ -470,5 +470,5 @@
     }
   }
 
-  return { rankIndex, rankFactor, addBest, chartBound, chartRefinement, roomBound, powerHead, powerBins, walk };
+  return { rankIndex, rankFactor, addBest, pairingRows, bestRate, chartBound, chartRefinement, roomBound, powerHead, powerBins, walk };
 });

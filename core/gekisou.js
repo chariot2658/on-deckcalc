@@ -865,6 +865,14 @@
    * The bound `s` is independent of the owned skills; it is never used to combine their gains.
    */
   const comboTimelineCache = new WeakMap();
+  function comboBoostPair(cb, keys) {
+    if (keys.length < 2) return (keys.length && cb.b.get(keys[0])) || [0, 0];
+    const tl = cb.timeline;
+    if (!tl.base.some((x) => x > 0)) return [0, 0];
+    const gains = comboTimelineGain(tl, keys);
+    for (let i = 0; i < 2; i++) gains[i] = tl.base[i] > 0 ? Math.max(0, gains[i] / tl.base[i] - 1) : 0;
+    return gains;
+  }
   function comboCountBoost(cb, keys, match) {
     if (!keys.length) return 0;
     if (keys.length === 1) return (cb.b.get(keys[0]) || [0, 0])[match];
@@ -872,7 +880,7 @@
     if (!(tl.base[match] > 0)) return 0;
     if (!comboTimelineCache.has(tl)) comboTimelineCache.set(tl, new Map());
     const cache = comboTimelineCache.get(tl), key = keys.slice().sort().join(",");
-    if (!cache.has(key)) cache.set(key, comboTimelineGain(tl, keys).map((gain, i) => tl.base[i] > 0 ? Math.max(0, gain / tl.base[i] - 1) : 0));
+    if (!cache.has(key)) cache.set(key, comboBoostPair(cb, keys));
     return cache.get(key)[match];
   }
 
@@ -929,6 +937,6 @@
     widenedJustRate, justWindowRows, justWindowsOf, justProfile, deckJustProfile, justTimeline,
     deckJustBoost, justSegments, segmentMean, luckGaugeBoost, gekisouSongType,
     MISSION_PT_OFFSET, comboRangeCounts, rankChances, aboveChance, expectedPercent,
-    comboAliases, comboCountBoost, comboTimelineGain,
+    comboAliases, comboCountBoost, comboBoostPair, comboTimelineGain,
   };
 });

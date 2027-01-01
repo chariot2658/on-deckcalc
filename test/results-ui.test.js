@@ -95,6 +95,10 @@ const settingsKey = "deckcalc:p:hk-tw-mo:settings";
     ...out, mode: "normal", input: { ...out.input, mode: "normal", boosts: 3, multi: { players: 5 }, objective: "points" },
     songs: [song], saved: true, simulated: true, groups: [{ type: 1, musicIds: [song.musicId], deck: song.saved, pool: [] }],
   };
+  page.renderResults({ ...sample, comparing: true, songs: undefined });
+  assert.match(html(), /已完成模擬/);
+  assert.match(html(), /class="points">1,234 pt/);
+  assert.doesNotMatch(html(), /saved-songs|NaN|undefined|Infinity/);
   page.renderResults(sample);
   row.onclick();
   const detail = () => select("#saved-deck").innerHTML;

@@ -57,7 +57,7 @@ function createWorkerClient(state, Engine) {
           const p = pending.get(d.id);
           if (!p) return;
           if (d.type === "progress") {
-            if (p.onProgress) p.onProgress(d.done, d.total, d.stage);
+            if (p.onProgress) p.onProgress(d.done, d.total, d.stage, d.groups);
             return;
           }
           pending.delete(d.id);

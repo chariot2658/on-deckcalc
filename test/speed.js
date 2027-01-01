@@ -1,6 +1,6 @@
 // Worker benchmark including replay preparation and simulation; --helpers uses real Node worker threads.
 // node test/speed.js [--all] [--score] [--fixed] [--breaks=2] [--repeat] [--helpers] [--quick] [--check-cache]
-//   [--search-mode=fast|standard|precise] [--helper-count=6] [--changed] [--data-root=path] [--roster=path] [--engine=path] [--worker=path] [--simulate=path] [--simworker=path] [--out=path] [--compare=path]
+//   [--search-mode=fast|standard|precise] [--helper-count=6] [--changed] [--expect-preview] [--data-root=path] [--roster=path] [--engine=path] [--worker=path] [--simulate=path] [--simworker=path] [--out=path] [--compare=path]
 //   [--songs=100003,100094,100087] [--max-level=27] [--difficulties=hard,expert] [--now=2026-10-18T00:00:00Z]
 // --pick tests a private room (optional --songs=...) instead of saved formations.
 // --solo [--mode=normal|challenge|try] --event=9 --boosts=10
@@ -160,6 +160,10 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
         finishStage();
         console.log("stages", pass, stages);
       }
+      if (msg.type === "progress" && msg.groups) {
+        preview = JSON.stringify(msg.groups);
+        console.log("saved groups ready (ms including CP)", Date.now() - requested);
+      }
       if (msg.type === "progress" && msg.stage !== stage) {
         if (["rewards", "orders"].includes(msg.stage)) work.replays += msg.total;
         finishStage();
@@ -214,7 +218,9 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
     return;
   }
   const withoutStats = (out) => { const { stats, ...rest } = out; return JSON.stringify(rest); };
+  let preview, requested;
   const run = async (label, msg) => {
+    preview = null;
     pass = label;
     replyType = msg.type === "search" ? "result" : "saved";
     work = { searches: 0, sets: 0, evaluated: 0, replays: 0 };
@@ -225,6 +231,10 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
     for (const k of Object.keys(stages)) delete stages[k];
     await vm.runInContext(msg.type === "search" ? "search(request)" : "savedDecks(request)", context);
     if (!result || result.error) throw new Error(JSON.stringify(result));
+    if (args.includes("--expect-preview") && label === "first") {
+      assert.ok(preview && result.groups.length === 4, "expected four simulated groups before comparisons");
+    }
+    if (preview) assert.ok(preview === JSON.stringify(result.groups), "early groups differ from the final groups");
     if (metrics) {
       assert.ok(!result.snapError && !result.rewardError && !result.scoreError && result.songs.length + (result.results?.length || 0) > 0);
       if (skip) {
@@ -242,6 +252,7 @@ const snaps = all ? master.t.MasterSupportCard.map((s) => ({ id: s._id, level: E
     }
   };
   const recalc = async (label) => {
+    requested = Date.now();
     const msg = context.msg;
     if (plan && E.eventHasChallenge(event)) {
       // Keep the CP search on the same worker as the main request, as in app.js.

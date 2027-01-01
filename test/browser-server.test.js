@@ -24,6 +24,8 @@ function get(url, type) {
   return body;
 }
 
+const samples = ["combo-samples.json", "challenge-samples.json"].filter((name) =>
+  fs.existsSync(require("node:path").resolve(__dirname, "../music-data", name)));
 // Registration is complete. Neither valid nor rejected requests may consult the filesystem.
 for (const name of ["existsSync", "readFileSync", "createReadStream"]) {
   mock.method(fs, name, () => assert.fail("request handler called fs." + name));
@@ -31,6 +33,7 @@ for (const name of ["existsSync", "readFileSync", "createReadStream"]) {
 try {
   assert.equal(get("/", "text/html"), get("/index.html?reload=1", "text/html"));
   get("/style.css", "text/css");
+  for (const name of samples) assert.ok(JSON.parse(get("/music-data/" + name, "application/json")).replay);
   for (const script of [...pageScripts, "worker.js", "simworker.js", "charts.js", "simulate.js"]) {
     get("/" + script, "text/javascript");
   }

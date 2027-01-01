@@ -594,10 +594,59 @@
     };
   }
 
+  // Measurements are independent of the roster. Timelines still come
+  // from the current replay and use the current master's skill rows.
+  async function readSamples(name) {
+    try {
+      if (typeof module !== "undefined" && module.exports) return require("./music-data/" + name);
+      const res = await fetch("music-data/" + name);
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null;
+    }
+  }
+  let challengeFile, comboFile;
+  async function challengeSamples(replay) {
+    const data = await (challengeFile ||= readSamples("challenge-samples.json"));
+    if (!replay || data?.replay !== replay || !data.keys || !data.rows) return null;
+    return (sid, key) => {
+      const i = data.keys[key], row = data.rows[sid];
+      if (Number.isInteger(i) && Array.isArray(row) && Number.isFinite(row[i])) return row[i];
+    };
+  }
+  async function comboSamples(replay, setting, ctx) {
+    if (!replay || setting !== "r12345:0.5") return null;
+    const data = await (comboFile ||= readSamples("combo-samples.json"));
+    if (!data || !data.hosts || !data.rows || !Array.isArray(data.keys) || !data.keys.every((k) => typeof k === "string") ||
+        data.replay !== replay || data.setting !== setting || data.support !== ctx.support ||
+        data.top !== ctx.top || data.idle !== ctx.idle || data.bandId !== ctx.bandId || data.characterId !== ctx.characterId ||
+        JSON.stringify(data.justTypes) !== JSON.stringify([...ctx.justTypes])) return null;
+    const sameHost = (id) => !!data.hosts[id] && JSON.stringify(data.hosts[id]) === JSON.stringify(ctx.rows[id]);
+    if (!sameHost(ctx.idle)) return null;
+    const ids = new Map(data.keys.map((k, i) => [k, i]));
+    if (ids.size !== data.keys.length) return null;
+    return (sid, percents, keys) => {
+      const row = data.rows[sid];
+      if (!Array.isArray(row) || !Array.isArray(row[1]) || row[1].length !== ids.size ||
+          JSON.stringify(row[0]) !== JSON.stringify(percents)) return null;
+      const b = new Map();
+      for (const k of keys) {
+        const pair = row[1][ids.get(k)];
+        if (Array.isArray(pair) && pair.length === 2 && pair.every(Number.isFinite) && sameHost(k.split(":")[0])) b.set(k, pair);
+      }
+      return { b };
+    };
+  }
+
   function comboBoostsWith(session, ctx, bt, scoreId, keys, entry) {
     const out = entry || { b: new Map(), s: [0, 0] };
     const todo = keys.filter((k) => !out.b.has(k));
     if (!todo.length && out.timeline) return out;
+    if (!todo.length) {
+      out.timeline = comboTimeline(session, ctx, bt, scoreId);
+      out.s = out.timeline.upper;
+      return out;
+    }
     const run = chartRunner(session, scoreId, gekisouPlay(bt, bt.percents, ctx.justTypes));
     const { support, top, idle } = ctx;
     const empty = {
@@ -982,7 +1031,7 @@
   const api = {
     ORDERS, performers, gekisouRequest, gekisouPlay, scoreOf, orderScores, rewardScores, chartRunner, meanScore, sampleScores, snapSkillRates, snapSkillJobs, measureSnapJobs,
     gekisouLevelFactors, gekisouSupportLevelFactors,
-    comboBoosts, comboContext, comboBoostsWith, comboRankChart, luckSeeds, loadReplay, patchDeck, openSession, battleSpec, measureBattleChart,
+    comboBoosts, comboContext, comboSamples, challengeSamples, comboBoostsWith, comboRankChart, luckSeeds, loadReplay, patchDeck, openSession, battleSpec, measureBattleChart,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.Simulate = api;
